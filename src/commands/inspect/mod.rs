@@ -3,6 +3,8 @@ pub mod health;
 pub mod health_checks;
 pub mod logs;
 pub mod ports;
+pub mod ports_fw;
+pub mod ports_sock;
 pub mod status;
 pub mod traffic;
 pub mod util;
