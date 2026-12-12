@@ -212,7 +212,7 @@ fn what_is_not_understood_is_unknown_not_closed() {
 }
 
 #[test]
-fn port_forward_to_the_router_is_never_reported_closed() {
+fn a_port_forward_to_the_router_is_let_in_by_ct_status_dnat() {
     let f = fw(
         &[(
             "cfg2",
@@ -222,7 +222,7 @@ fn port_forward_to_the_router_is_never_reported_closed() {
         "REJECT",
     );
     let r = at(&f, false, "tcp", 22);
-    assert_eq!(r.verdict, Verdict::Unknown, "{r:?}");
+    assert_eq!(r.verdict, Verdict::Open, "{r:?}");
     assert!(r.reason.contains("ssh-alt"));
     let to_lan = fw(
         &[(
@@ -245,7 +245,24 @@ fn port_forward_to_the_router_is_never_reported_closed() {
         )],
         "REJECT",
     );
-    assert_eq!(at(&to_self, false, "tcp", 8080).verdict, Verdict::Unknown);
+    assert_eq!(at(&to_self, false, "tcp", 8080).verdict, Verdict::Open);
+    // a rule in front of `ct status dnat accept` still wins
+    let blocked = fw(
+        &[
+            (
+                "cfg2",
+                "rule",
+                json!({"name": "no-ssh", "src": "wan", "proto": "tcp", "dest_port": "22", "target": "REJECT"}),
+            ),
+            (
+                "cfg3",
+                "redirect",
+                json!({"src": "wan", "src_dport": "2222", "dest_port": "22", "proto": "tcp"}),
+            ),
+        ],
+        "REJECT",
+    );
+    assert_eq!(at(&blocked, false, "tcp", 22).verdict, Verdict::Closed);
 }
 
 #[test]

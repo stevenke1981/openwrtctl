@@ -67,17 +67,20 @@ pub fn parse_sysinfo(v: &Value) -> SysInfo {
         number(m, "total").unwrap_or(0),
         number(m, "free").unwrap_or(0),
     );
-    let available = number(m, "available").unwrap_or_else(|| {
-        free + number(m, "buffered").unwrap_or(0) + number(m, "cached").unwrap_or(0)
-    });
+    // procd reports 0 when the kernel has no MemAvailable
+    let available = number(m, "available")
+        .filter(|a| *a > 0)
+        .unwrap_or_else(|| {
+            free + number(m, "buffered").unwrap_or(0) + number(m, "cached").unwrap_or(0)
+        });
     let space = |k: &str| {
         let s = &v[k];
-        let total = number(s, "total")?;
+        // procd's `root` and `tmp` are in KiB (kscale), unlike `memory`, which is in bytes
+        let kib = |key: &str| number(s, key).map(|n| n.saturating_mul(1024));
+        let total = kib("total")?;
         (total > 0).then(|| Space {
             total,
-            free: number(s, "avail")
-                .or_else(|| number(s, "free"))
-                .unwrap_or(0),
+            free: kib("avail").or_else(|| kib("free")).unwrap_or(0),
         })
     };
     SysInfo {
@@ -167,20 +170,35 @@ mod tests {
     }
 
     #[test]
-    fn load_is_scaled_and_available_memory_is_derived_when_missing() {
-        let s = parse_sysinfo(&json!({"load": [65536, 32768, 0], "uptime": 5,
-            "memory": {"total": 100, "free": 10, "buffered": 5, "cached": 20},
-            "root": {"total": 1000, "free": 100, "avail": 90}, "tmp": {"total": 0}}));
+    fn real_system_info_shape() {
+        // procd system.c: memory in bytes, root and tmp in KiB, load scaled by 65536
+        let s = parse_sysinfo(
+            &json!({"localtime": 1_700_003_600u64, "unixtime": 1_700_000_000u64,
+            "uptime": 5, "load": [65536, 32768, 0],
+            "memory": {"total": 268_435_456u64, "free": 100_000_000u64, "shared": 0, "buffered": 1_000_000,
+                       "available": 150_000_000u64, "cached": 20_000_000},
+            "root": {"total": 100_000, "free": 60_000, "used": 40_000, "avail": 50_000},
+            "tmp": {"total": 130_000, "free": 129_000, "used": 1000, "avail": 129_000},
+            "swap": {"total": 0, "free": 0}}),
+        );
         assert_eq!(s.load[0], 1.0);
         assert_eq!(s.load[1], 0.5);
-        assert_eq!(s.mem_available, 35);
+        assert_eq!(s.mem_available, 150_000_000);
         assert_eq!(
             s.root,
             Some(Space {
-                total: 1000,
-                free: 90
+                total: 102_400_000,
+                free: 51_200_000
             })
         );
-        assert_eq!(s.tmp, None);
+        assert_eq!(s.tmp.map(|t| t.total), Some(133_120_000));
+    }
+
+    #[test]
+    fn old_kernels_report_zero_available_memory() {
+        let s = parse_sysinfo(&json!({"memory": {"total": 100, "free": 10, "buffered": 5,
+            "available": 0, "cached": 20}}));
+        assert_eq!(s.mem_available, 35);
+        assert_eq!(s.root, None);
     }
 }

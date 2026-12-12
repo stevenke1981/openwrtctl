@@ -354,6 +354,7 @@ pub fn reach(
             },
         }
     }
+    let by_rule = result.is_some();
     let mut result = result.unwrap_or_else(|| {
         let policy = fw.input_policy(zone);
         match policy {
@@ -376,26 +377,28 @@ pub fn reach(
     {
         result = Reach::new(Verdict::Restricted, why);
     }
+    // firewall4 ruleset.uc: after the zone's own input rules and before its policy comes
+    // `ct status dnat accept`, so a port forward to the router is let in unless a rule before it
+    // said otherwise.
     for s in fw.sections.iter().filter(|s| s.kind == "redirect") {
-        let hit = local_redirect(s, zone, ipv6, proto, port, own);
-        let (verdict, text) = match hit {
+        let (verdict, text) = match local_redirect(s, zone, ipv6, proto, port, own) {
             Hit::Skip => continue,
             Hit::Unknown(why) => (Verdict::Unknown, why),
             Hit::Match { restricted } => (
                 if restricted {
                     Verdict::Restricted
                 } else {
-                    Verdict::Unknown
+                    Verdict::Open
                 },
                 format!(
-                    "port forward {} sends traffic from {} to this port, and whether the zone's input rules also let it in was not determined",
+                    "port forward {} from {} to this port is accepted by firewall4",
                     name_of(s),
                     zone.name
                 ),
             ),
         };
-        if verdict > result.verdict || result.verdict == Verdict::Closed {
-            result = Reach::new(verdict.max(Verdict::Unknown), text);
+        if !by_rule && verdict > result.verdict {
+            result = Reach::new(verdict, text);
         }
     }
     if result.verdict == Verdict::Closed && !custom.is_empty() {

@@ -96,7 +96,14 @@ pub struct Clients {
 }
 
 pub fn normalize_mac(s: &str) -> Option<String> {
-    let t = s.trim().to_lowercase().replace('-', ":");
+    let mut t = s.trim().to_lowercase().replace('-', ":");
+    // odhcpd's `ipv4leases` prints 12 hex digits without separators
+    if t.len() == 12 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        t = (0..6)
+            .map(|i| &t[2 * i..2 * i + 2])
+            .collect::<Vec<_>>()
+            .join(":");
+    }
     let parts: Vec<&str> = t.split(':').collect();
     let ok = parts.len() == 6
         && parts
@@ -124,122 +131,9 @@ pub fn mac_from_duid(duid: &str) -> Option<String> {
     normalize_mac(&text.join(":"))
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Lease {
-    pub mac: Option<String>,
-    pub ip: String,
-    pub name: String,
-    pub remaining: Option<u64>,
-    pub infinite: bool,
-    pub interface: String,
-}
-
-fn clean_name(n: &str) -> String {
-    match n.trim() {
-        "*" | "-" => String::new(),
-        n => n.to_string(),
-    }
-}
-
-/// `/tmp/dhcp.leases`: `EXPIRY MAC IP NAME CLIENTID` for IPv4, `EXPIRY IAID IPV6 NAME DUID` for
-/// IPv6. `now` is the router's clock; without it the remaining time is unknown.
-pub fn parse_lease_file(content: &str, now: Option<u64>) -> Vec<Lease> {
-    content
-        .lines()
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 3 || f[0] == "duid" {
-                return None;
-            }
-            let expiry: u64 = f[0].parse().ok()?;
-            let (mac, ip) = match normalize_mac(f[1]) {
-                Some(m) => (Some(m), f[2].to_string()),
-                None => (f.get(4).and_then(|d| mac_from_duid(d)), f[2].to_string()),
-            };
-            Some(Lease {
-                mac,
-                ip,
-                name: clean_name(f.get(3).copied().unwrap_or("")),
-                infinite: expiry == 0,
-                remaining: (expiry != 0)
-                    .then(|| now.map(|n| expiry.saturating_sub(n)))
-                    .flatten(),
-                interface: String::new(),
-            })
-        })
-        .collect()
-}
-
-/// `luci-rpc getDHCPLeases`: `expires` is the time left.
-pub fn parse_luci_leases(v: &Value) -> Vec<Lease> {
-    let mut out = vec![];
-    for l in list(v, "dhcp_leases") {
-        out.push(Lease {
-            mac: normalize_mac(&text(l, "macaddr")),
-            ip: text(l, "ipaddr"),
-            name: clean_name(&text(l, "hostname")),
-            remaining: number(l, "expires"),
-            infinite: false,
-            interface: String::new(),
-        });
-    }
-    for l in list(v, "dhcp6_leases") {
-        let mac = normalize_mac(&text(l, "macaddr")).or_else(|| mac_from_duid(&text(l, "duid")));
-        let mut ips: Vec<String> = list(l, "ip6addrs")
-            .iter()
-            .filter_map(|a| {
-                a.as_str()
-                    .map(|s| s.split('/').next().unwrap_or(s).to_string())
-            })
-            .collect();
-        if ips.is_empty() {
-            ips.push(text(l, "ip6addr"));
-        }
-        for ip in ips.into_iter().filter(|i| !i.is_empty()) {
-            out.push(Lease {
-                mac: mac.clone(),
-                ip,
-                name: clean_name(&text(l, "hostname")),
-                remaining: number(l, "expires"),
-                ..Default::default()
-            });
-        }
-    }
-    out.retain(|l| !l.ip.is_empty());
-    out
-}
-
-/// odhcpd's `dhcp ipv6leases`.
-pub fn parse_ipv6_leases(v: &Value) -> Vec<Lease> {
-    let mut out = vec![];
-    let Some(devices) = v["device"].as_object() else {
-        return out;
-    };
-    for (dev, d) in devices {
-        for l in list(d, "leases") {
-            let mac = mac_from_duid(&text(l, "duid"));
-            let name = clean_name(&text(l, "hostname"));
-            for a in list(l, "ipv6-addr") {
-                let (ip, valid) = match a {
-                    Value::String(s) => (s.clone(), None),
-                    _ => (text(a, "address"), number(a, "valid-lifetime")),
-                };
-                if ip.is_empty() {
-                    continue;
-                }
-                out.push(Lease {
-                    mac: mac.clone(),
-                    ip,
-                    name: name.clone(),
-                    infinite: valid == Some(u32::MAX as u64),
-                    remaining: valid.filter(|v| *v != u32::MAX as u64),
-                    interface: dev.clone(),
-                });
-            }
-        }
-    }
-    out
-}
+#[path = "clients_leases.rs"]
+mod leases;
+pub use leases::*;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Neighbour {
@@ -432,6 +326,10 @@ pub fn collect(router: &dyn Router, env: &Env) -> Clients {
         .call(&Call::read("dhcp", "ipv6leases"))
         .map(|v| leases.extend(parse_ipv6_leases(&v)));
     sources.push(status("dhcp ipv6 leases", r));
+    // Only present when odhcpd serves DHCPv4: its absence is normal and not reported.
+    if let Ok(v) = router.call(&Call::read("dhcp", "ipv4leases")) {
+        leases.extend(parse_ipv4_leases(&v));
+    }
 
     // neighbours
     let neighbours = exec_text(router, &["ip", "neigh", "show"])

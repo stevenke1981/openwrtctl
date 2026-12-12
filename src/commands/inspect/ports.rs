@@ -210,15 +210,18 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
     let ifaces = load_interfaces(r);
     let fw = Firewall::load(r);
 
-    let mut caveats = listing_notes;
+    let caveats = listing_notes;
     let mut custom = vec![];
     match nft_snippets(r) {
         Ok(files) => custom.extend(files.into_iter().map(|f| format!("nftables file {f}"))),
         Err(e) => custom.push(format!("nftables snippets that could not be checked ({e})")),
     }
-    let inactive = fw4_loaded(r) == Some(false);
-    if fw4_loaded(r).is_none() {
-        caveats.push("whether the firewall rules are loaded could not be checked".into());
+    let loaded = fw4_loaded(r);
+    let inactive = loaded == Some(false);
+    if loaded.is_none() {
+        // no nft: an older firewall, or a router that cannot be asked. Either way the
+        // configuration is not proof of what is enforced.
+        custom.push("the loaded firewall could not be checked (nft is not available)".into());
     }
 
     let empty_fw = Firewall::default();
@@ -572,6 +575,28 @@ udp        0      0 0.0.0.0:68              0.0.0.0:*                           
         )]);
         let o = run(&r.ctx(), &Args {}).unwrap();
         assert_eq!(find(&o, "tcp", 53)["internet"], "restricted");
+    }
+
+    #[test]
+    fn without_nft_closed_becomes_unknown() {
+        let r = router(&[]).handle_exec(|e| {
+            (e.argv[0] == "nft").then(|| {
+                Ok(crate::router::ExecOutput {
+                    exit: 127,
+                    ..Default::default()
+                })
+            })
+        });
+        let o = run(&r.ctx(), &Args {}).unwrap();
+        assert_eq!(find(&o, "tcp", 22)["internet"], "unknown");
+        assert!(
+            find(&o, "tcp", 22)["internet_reason"]
+                .as_str()
+                .unwrap()
+                .contains("nft is not available")
+        );
+        assert_eq!(find(&o, "tcp", 9000)["scope"], "router_only");
+        assert_eq!(o.exit, 1);
     }
 
     #[test]

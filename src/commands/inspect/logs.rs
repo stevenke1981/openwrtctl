@@ -101,14 +101,18 @@ fn split_program(msg: &str) -> String {
     }
 }
 
-/// `log read`: `priority` is the syslog value (facility * 8 + severity), `source` 1 is the kernel.
+/// `log read` (ubox logd): `priority` is the syslog value (facility * 8 + severity), `source` 0 is
+/// the kernel and 1 syslog, `time` is milliseconds since the epoch.
 pub fn parse_log_read(v: &Value) -> Vec<LogEntry> {
     list(v, "log")
         .iter()
         .map(|e| {
             let p = number(e, "priority").unwrap_or(6);
             let msg = text(e, "msg");
-            let kernel = number(e, "source") == Some(1) || p >> 3 == 0;
+            let kernel = match number(e, "source") {
+                Some(source) => source == 0,
+                None => p >> 3 == 0,
+            };
             LogEntry {
                 time_ms: number(e, "time"),
                 kernel,
@@ -321,10 +325,10 @@ mod tests {
 
     fn router() -> FakeRouter {
         FakeRouter::new().on("log", "read", json!({"log": [
-            {"msg": "dnsmasq-dhcp[1]: DHCPACK(br-lan) 192.0.2.5 aa:bb phone", "id": 1, "priority": 30, "source": 0, "time": 1000000},
-            {"msg": "hostapd: phy0-ap0: STA aa:bb:cc IEEE 802.11: disassociated", "id": 2, "priority": 28, "source": 0, "time": 2000000},
-            {"msg": "[   10.1] Out of memory: Killed process 77 (x)", "id": 3, "priority": 3, "source": 1, "time": 3000000},
-            {"msg": "dropbear[9]: Bad password attempt\u{1b}[2J", "id": 4, "priority": 37, "source": 0, "time": 4000000}]}))
+            {"msg": "dnsmasq-dhcp[1]: DHCPACK(br-lan) 192.0.2.5 aa:bb phone", "id": 1, "priority": 30, "source": 1, "time": 1000000},
+            {"msg": "hostapd: phy0-ap0: STA aa:bb:cc IEEE 802.11: disassociated", "id": 2, "priority": 28, "source": 1, "time": 2000000},
+            {"msg": "[   10.1] Out of memory: Killed process 77 (x)", "id": 3, "priority": 3, "source": 0, "time": 3000000},
+            {"msg": "dropbear[9]: Bad password attempt\u{1b}[2J", "id": 4, "priority": 37, "source": 1, "time": 4000000}]}))
     }
 
     #[test]
