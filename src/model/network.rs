@@ -134,7 +134,7 @@ pub struct Zone {
 
 impl Zone {
     pub fn contains(&self, iface: &Iface) -> bool {
-        self.networks.iter().any(|n| *n == iface.name)
+        self.networks.contains(&iface.name)
             || (!iface.device.is_empty() && self.devices.contains(&iface.device))
     }
 }
@@ -195,21 +195,19 @@ impl Firewall {
     }
 }
 
-/// The zones that face the internet: those with an interface that has a default route, else the
-/// zone called `wan`.
+/// The zones that face the internet: those with an interface that has a default route, and the
+/// zone called `wan` as well. A VPN that takes over the default route must not hide the real WAN
+/// zone from an analysis that is about what the internet can reach.
 pub fn wan_zones<'a>(ifaces: &[Iface], zones: &'a [Zone]) -> Vec<&'a Zone> {
-    let by_route: Vec<&Zone> = zones
+    zones
         .iter()
         .filter(|z| {
-            ifaces
-                .iter()
-                .any(|i| i.has_default_route() && z.contains(i))
+            z.name == "wan"
+                || ifaces
+                    .iter()
+                    .any(|i| i.has_default_route() && z.contains(i))
         })
-        .collect();
-    if !by_route.is_empty() {
-        return by_route;
-    }
-    zones.iter().filter(|z| z.name == "wan").collect()
+        .collect()
 }
 
 /// The interfaces that connect to the internet: in a WAN zone or holding a default route. Without
@@ -252,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn wan_is_found_by_default_route_not_by_name() {
+    fn wan_is_found_by_default_route_and_by_name() {
         let ifaces = parse_interfaces(&dump());
         let zones = vec![
             Zone {
@@ -272,8 +270,8 @@ mod tests {
             },
         ];
         let w = wan_zones(&ifaces, &zones);
-        assert_eq!(w.len(), 1);
-        assert_eq!(w[0].name, "uplink");
+        let names: Vec<&str> = w.iter().map(|z| z.name.as_str()).collect();
+        assert_eq!(names, ["uplink", "wan"]);
         let wi = wan_interfaces(&ifaces, &zones);
         assert_eq!(wi.len(), 1);
         assert_eq!(wi[0].gateway(false), Some("203.0.113.1"));
@@ -305,5 +303,32 @@ mod tests {
         d["interface"][1]["ipv4-address"][0]["address"] = json!("100.64.1.2");
         let ifaces = parse_interfaces(&d);
         assert!(public_addresses(&wan_interfaces(&ifaces, &[])).is_empty());
+    }
+
+    #[test]
+    fn a_vpn_with_the_default_route_does_not_hide_the_wan_zone() {
+        let mut d = dump();
+        d["interface"][1]["route"] = json!([]);
+        d["interface"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"interface": "vpn", "up": true, "l3_device": "wg0",
+            "route": [{"target": "0.0.0.0", "mask": 0, "nexthop": "10.0.0.1"}]}));
+        let ifaces = parse_interfaces(&d);
+        let zone = |name: &str, net: &str| Zone {
+            name: name.into(),
+            networks: vec![net.into()],
+            ..Default::default()
+        };
+        let zones = vec![
+            zone("lan", "lan"),
+            zone("wan", "wan"),
+            zone("tunnel", "vpn"),
+        ];
+        let names: Vec<&str> = wan_zones(&ifaces, &zones)
+            .iter()
+            .map(|z| z.name.as_str())
+            .collect();
+        assert_eq!(names, ["wan", "tunnel"]);
     }
 }

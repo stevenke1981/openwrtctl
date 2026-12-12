@@ -198,7 +198,8 @@ const PROC_SCRIPT: &str =
 /// Tries `netstat`, `ss`, then `/proc/net`. Returns the sockets and what could not be learned.
 pub fn listening(router: &dyn Router) -> Result<(Vec<Socket>, Vec<String>)> {
     let mut last = Error::failed("no program that lists sockets could be run");
-    let tries: [(&[&str], fn(&str) -> Vec<Socket>); 2] = [
+    type Lister = (&'static [&'static str], fn(&str) -> Vec<Socket>);
+    let tries: [Lister; 2] = [
         (&["netstat", "-tulnp"], parse_netstat),
         (&["ss", "-H", "-tulnp"], parse_ss),
     ];

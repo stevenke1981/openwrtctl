@@ -257,6 +257,7 @@ fn best_supported(v: &Value) -> Option<u64> {
 pub fn links(devices: &Value, wan_devices: &[String]) -> Vec<Check> {
     let mut out = vec![];
     let mut examined = 0;
+    let mut compared = 0;
     let Some(map) = devices.as_object() else {
         return out;
     };
@@ -269,6 +270,7 @@ pub fn links(devices: &Value, wan_devices: &[String]) -> Vec<Check> {
         let (Some(got), Some(best)) = (speed_of(&speed), best_supported(d)) else {
             continue;
         };
+        compared += 1;
         let half = speed.ends_with('H');
         let is_wan = wan_devices.contains(name);
         let slow = got < best;
@@ -290,17 +292,23 @@ pub fn links(devices: &Value, wan_devices: &[String]) -> Vec<Check> {
         out.push(Check::new("link", level, "Link speed", detail));
     }
     if out.is_empty() {
-        let detail = if examined == 0 {
-            "no Ethernet port with a link reported its speed".to_string()
-        } else {
-            format!(
-                "{examined} port(s) at the speed they support, or the router does not report what they support"
+        let (level, detail) = if examined == 0 {
+            (
+                Level::Info,
+                "no Ethernet port with a link reported its speed (not checked)".to_string(),
             )
-        };
-        let level = if examined == 0 {
-            Level::Info
+        } else if compared == 0 {
+            (
+                Level::Info,
+                format!(
+                    "{examined} port(s) have a link, but the router does not say what speed they support (not checked)"
+                ),
+            )
         } else {
-            Level::Ok
+            (
+                Level::Ok,
+                format!("{compared} port(s) run at the best speed they support"),
+            )
         };
         out.push(Check::new("link", level, "Link speed", detail));
     }
@@ -530,5 +538,14 @@ mod tests {
         assert_eq!(c[1].level, Level::Warning);
         assert!(!c[1].detail.contains("Out of memory"));
         assert_eq!(log(&[])[0].level, Level::Unknown);
+    }
+
+    #[test]
+    fn unknown_port_capabilities_are_not_a_pass() {
+        let d = json!({"lan1": {"speed": "100F", "carrier": true}});
+        assert_eq!(links(&d, &[])[0].level, Level::Info);
+        let ok =
+            json!({"lan1": {"speed": "1000F", "carrier": true, "link-supported": ["1000baseT-F"]}});
+        assert_eq!(links(&ok, &[])[0].level, Level::Ok);
     }
 }

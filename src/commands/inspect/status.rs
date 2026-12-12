@@ -1,5 +1,5 @@
 //! `status`: what the router is and whether it is connected.
-use super::util::{bytes, clients_env, clock, duration, part, sysinfo, why};
+use super::util::{bytes, clients_env, clock, duration, part, sysinfo, unreadable, why};
 use crate::context::Ctx;
 use crate::error::Result;
 use crate::model::clients;
@@ -9,7 +9,7 @@ use crate::model::network::{
 use crate::model::release::Board;
 use crate::model::wireless;
 use crate::outcome::{Outcome, safe};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fmt::Write;
 
 #[derive(Debug, clap::Args)]
@@ -96,14 +96,14 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
             );
         }
     }
-    if let Err(e) = &fw {
-        if !e.is_missing() {
-            let _ = writeln!(
-                t,
-                "          firewall zones {}: WAN found by name or route only",
-                why(e)
-            );
-        }
+    if let Err(e) = &fw
+        && !e.is_missing()
+    {
+        let _ = writeln!(
+            t,
+            "          firewall zones {}: WAN found by name or route only",
+            why(e)
+        );
     }
     for i in &lan {
         let _ = writeln!(t, "LAN {}", describe_iface(i));
@@ -167,7 +167,7 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
     let data = json!({
         "board": part(&board),
         "system": part(&info),
-        "wan": part(&ifaces.as_ref().map(|_| wan.clone()).map_err(|e| crate::error::Error::failed(e.to_string()))),
+        "wan": match &ifaces { Ok(_) => json!(wan), Err(e) => unreadable(e) },
         "wan_zones": wan_zones(list, &zones).iter().map(|z| z.name.clone()).collect::<Vec<_>>(),
         "wan_public_addresses": public_addresses(&wan).iter().map(ToString::to_string).collect::<Vec<_>>(),
         "lan": lan,
@@ -219,9 +219,6 @@ fn describe_wan(i: &Iface) -> String {
     }
     s.trim_end().trim_end_matches(',').to_string()
 }
-
-#[allow(dead_code)]
-fn _json_type(_: &Value) {}
 
 #[cfg(test)]
 mod tests {

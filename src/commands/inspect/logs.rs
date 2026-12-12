@@ -1,5 +1,5 @@
 //! `logs`: the system log, filtered on this side so that no value reaches a shell.
-use super::util::{clock, why};
+use super::util::clock;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
 use crate::model::{list, number, text};
@@ -192,10 +192,10 @@ pub fn fetch(router: &dyn Router) -> Result<Vec<LogEntry>> {
 
 fn fetch_kernel(router: &dyn Router) -> Result<Vec<LogEntry>> {
     for argv in [vec!["dmesg", "-r"], vec!["dmesg"]] {
-        if let Ok(o) = router.exec(&Exec::read(argv)) {
-            if o.exit == 0 {
-                return Ok(parse_dmesg(&o.text()));
-            }
+        if let Ok(o) = router.exec(&Exec::read(argv))
+            && o.exit == 0
+        {
+            return Ok(parse_dmesg(&o.text()));
         }
     }
     Ok(fetch(router)?.into_iter().filter(|e| e.kernel).collect())
@@ -237,10 +237,10 @@ pub fn filter(
 }
 
 fn router_now(router: &dyn Router, entries: &[LogEntry]) -> Option<(u64, bool)> {
-    if let Ok(o) = router.exec(&Exec::read(["date", "+%s"])) {
-        if let Some(n) = o.text().trim().parse::<u64>().ok().filter(|_| o.exit == 0) {
-            return Some((n * 1000, true));
-        }
+    if let Ok(o) = router.exec(&Exec::read(["date", "+%s"]))
+        && let Some(n) = o.text().trim().parse::<u64>().ok().filter(|_| o.exit == 0)
+    {
+        return Some((n * 1000, true));
     }
     entries
         .iter()
@@ -299,7 +299,6 @@ pub fn run(ctx: &Ctx, a: &Args) -> Result<Outcome> {
             "No matching lines ({total} lines in the router's log; its buffer is small, older lines are gone)."
         );
     }
-    let _ = why;
     let data = json!({ "lines": shown, "matched_of": total, "times_are": "UTC" });
     Ok(Outcome::new(data, t))
 }

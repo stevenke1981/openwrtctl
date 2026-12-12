@@ -529,10 +529,10 @@ pub fn collect(router: &dyn Router, env: &Env) -> Clients {
         c.signal = s.signal;
         c.rx_rate = s.rx_rate;
         c.tx_rate = s.tx_rate;
-        if let Some((_, net)) = env.wifi.iter().find(|(i, _)| *i == s.ifname) {
-            if !net.is_empty() {
-                c.interface = net.clone();
-            }
+        if let Some((_, net)) = env.wifi.iter().find(|(i, _)| *i == s.ifname)
+            && !net.is_empty()
+        {
+            c.interface = net.clone();
         }
         c.see(Evidence::Wifi);
     }

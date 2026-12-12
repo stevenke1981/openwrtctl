@@ -4,7 +4,7 @@ use super::ports_fw::{Reach, Verdict, custom_parts, reach};
 use super::ports_sock::{Socket, listening};
 use super::util::{unreadable, why};
 use crate::context::Ctx;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::model::network::{
     Firewall, Iface, Zone, load_interfaces, public_addresses, wan_interfaces, wan_zones,
 };
@@ -416,13 +416,13 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
         "custom": custom,
         "notes": caveats,
     });
-    let _ = Error::Declined;
     Ok(Outcome::new(data, t).with_exit(u8::from(attention > 0)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Error;
     use crate::testing::FakeRouter;
     use serde_json::{Value, json};
 
