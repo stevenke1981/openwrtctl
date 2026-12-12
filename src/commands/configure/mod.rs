@@ -1,6 +1,9 @@
+pub mod change;
 pub mod dhcp;
 pub mod firewall;
 pub mod net;
 pub mod system;
+pub mod timezone;
 pub mod uci;
+pub mod valid;
 pub mod wifi;
