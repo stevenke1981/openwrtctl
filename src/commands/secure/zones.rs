@@ -84,26 +84,29 @@ impl Interface {
     }
     /// A protocol or device that carries another connection inside.
     fn tunnel(&self) -> bool {
-        const DEVICES: &[&str] = &[
-            "tun",
-            "tap",
-            "wg",
-            "ppp",
-            "tailscale",
-            "zt",
-            "gre",
-            "vti",
-            "ipsec",
-            "xfrm",
-            "sit",
-            "l2tp",
-            "pptp",
-            "he-",
-            "vx",
-        ];
-        !matches!(self.proto.as_str(), "static" | "dhcp" | "dhcpv6")
-            || DEVICES.iter().any(|d| self.device.starts_with(d))
+        !matches!(self.proto.as_str(), "static" | "dhcp" | "dhcpv6") || tunnel_device(&self.device)
     }
+}
+
+pub fn tunnel_device(name: &str) -> bool {
+    const DEVICES: &[&str] = &[
+        "tun",
+        "tap",
+        "wg",
+        "ppp",
+        "tailscale",
+        "zt",
+        "gre",
+        "vti",
+        "ipsec",
+        "xfrm",
+        "sit",
+        "l2tp",
+        "pptp",
+        "he-",
+        "vx",
+    ];
+    DEVICES.iter().any(|d| name.starts_with(d))
 }
 
 fn wan_name(name: &str) -> bool {

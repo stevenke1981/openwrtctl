@@ -15,6 +15,8 @@ pub enum How {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Login {
+    /// Of the log message.
+    pub id: u64,
     pub time_ms: u64,
     pub accepted: bool,
     pub how: How,
@@ -77,6 +79,7 @@ fn login(line: &LogLine) -> Option<Login> {
         _ => before.split_once(" for ").map_or("", |(_, u)| u),
     };
     Some(Login {
+        id: line.id,
         time_ms: line.time_ms,
         accepted,
         how,
@@ -129,6 +132,7 @@ mod tests {
 
     fn one(text: &str) -> Option<Login> {
         parse(&[LogLine {
+            id: 1,
             time_ms: 1,
             text: text.into(),
         }])

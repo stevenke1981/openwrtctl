@@ -110,6 +110,8 @@ impl Socket {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
+    /// Counts up until the router restarts.
+    pub id: u64,
     pub time_ms: u64,
     pub text: String,
 }
@@ -185,6 +187,35 @@ impl Facts {
     }
     pub fn config(&self, name: &str) -> &Part<Vec<Section>> {
         self.configs.get(name).unwrap_or(&Part::Missing)
+    }
+    /// The parts that could not be read, with the reason.
+    pub fn unreadable(&self) -> Vec<(String, String)> {
+        fn why<T>(p: &Part<T>) -> Option<String> {
+            matches!(p, Part::Unreadable(_)).then(|| p.reason())
+        }
+        let parts = [
+            ("release", why(&self.board)),
+            ("connection", why(&self.session)),
+            ("interfaces", why(&self.interfaces)),
+            ("unsaved settings", why(&self.staged)),
+            ("firewall rules of services", why(&self.service_rules)),
+            ("running services", why(&self.commands)),
+            ("listening programs", why(&self.sockets)),
+            ("running firewall rules", why(&self.ruleset)),
+            ("accounts", why(&self.accounts)),
+            ("SSH keys", why(&self.root_keys)),
+            ("startup commands", why(&self.startup)),
+            ("log", why(&self.log)),
+        ];
+        let parts = parts.into_iter().map(|(n, w)| (n.to_string(), w));
+        let configs = self
+            .configs
+            .iter()
+            .map(|(n, c)| (format!("settings of {n}"), why(c)));
+        parts
+            .chain(configs)
+            .filter_map(|(n, w)| Some((n, w?)))
+            .collect()
     }
     /// The sections of one type; empty when there are none or they cannot be read.
     pub fn sections(&self, config: &str, kind: &str) -> Vec<&Section> {
@@ -409,6 +440,7 @@ pub fn read_log(router: &dyn Router) -> Result<Part<Vec<LogLine>>> {
             list(&v, "log")
                 .iter()
                 .map(|l| LogLine {
+                    id: number(l, "id").unwrap_or(0),
                     time_ms: number(l, "time").unwrap_or(0),
                     text: text(l, "msg"),
                 })
