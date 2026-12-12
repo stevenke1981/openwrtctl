@@ -73,7 +73,10 @@ const TMP_RESERVE: u64 = 1 << 20;
 /// The image fits into /tmp, which is memory, and leaves enough for the installation.
 pub fn memory(ctx: &Ctx, bytes: u64) -> Result<()> {
     let info = ctx.router.call(&Call::read("system", "info"))?;
-    let memory = number(&info["memory"], "available").or_else(|| number(&info["memory"], "free"));
+    // 0 comes from kernels that do not tell.
+    let memory = number(&info["memory"], "available")
+        .filter(|n| *n > 0)
+        .or_else(|| number(&info["memory"], "free"));
     let tmp = number(&info["tmp"], "avail")
         .or_else(|| number(&info["tmp"], "free"))
         .map(|kib| kib.saturating_mul(1024));
