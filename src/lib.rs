@@ -8,9 +8,12 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod download;
 pub mod error;
+pub mod firmware;
 pub mod model;
 pub mod outcome;
+pub mod packages;
 pub mod router;
 pub mod secret;
 #[cfg(test)]
