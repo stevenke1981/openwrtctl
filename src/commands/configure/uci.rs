@@ -26,9 +26,12 @@ enum Command {
     },
     /// Set options, or create a section with CONFIG.SECTION=TYPE
     Set {
-        /// CONFIG.SECTION.OPTION=VALUE; without =VALUE it is asked for or read from stdin
+        /// CONFIG.SECTION.OPTION=VALUE; without =VALUE it is asked for
         #[arg(required = true)]
         paths: Vec<String>,
+        /// Read the values that are left out from stdin, one per line
+        #[arg(long)]
+        values_stdin: bool,
         #[command(flatten)]
         dry: DryRun,
     },
@@ -141,8 +144,12 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     let (dry, title, ops, warnings) = match &args.command {
         Command::Show { path, show_secrets } => return show(ctx, path.as_deref(), *show_secrets),
         Command::Changes => return changes(ctx),
-        Command::Set { paths, dry } => {
-            let (ops, warnings) = set(ctx, paths)?;
+        Command::Set {
+            paths,
+            values_stdin,
+            dry,
+        } => {
+            let (ops, warnings) = set(ctx, paths, *values_stdin)?;
             (dry, "Change settings", ops, warnings)
         }
         Command::AddList { paths, dry } => {
@@ -156,7 +163,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     change::run(ctx, *dry, ChangeSet::new(title, ops), &warnings)
 }
 
-fn set(ctx: &Ctx, paths: &[String]) -> Result<(Vec<UciOp>, Vec<String>)> {
+fn set(ctx: &Ctx, paths: &[String], stdin: bool) -> Result<(Vec<UciOp>, Vec<String>)> {
     let mut loaded = Loaded::new(ctx);
     let (mut ops, mut warnings) = (vec![], vec![]);
     let mut created: Vec<(String, String)> = vec![];
@@ -205,7 +212,7 @@ fn set(ctx: &Ctx, paths: &[String]) -> Result<(Vec<UciOp>, Vec<String>)> {
                 }
                 v
             }
-            None => change::read_secret(ctx, &format!("value of {shown}"), ctx.no_input)?,
+            None => change::read_secret(ctx, &format!("value of {shown}"), stdin)?,
         };
         ops.push(UciOp::set(&config, &name, &option, value));
     }

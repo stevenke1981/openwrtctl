@@ -162,7 +162,16 @@ pub fn run(ctx: &Ctx, dry: DryRun, change: ChangeSet, warnings: &[String]) -> Re
             format!("{text}Dry run: nothing was changed.\n"),
         ));
     }
-    ctx.confirm(&format!("{text}Apply this?"))?;
+    if ctx.no_input {
+        // The text becomes part of an error message, which is one line.
+        let line = text.trim_end().replace("\n  ", "; ").replace('\n', ". ");
+        ctx.confirm(&format!("{line}. Apply this?"))?;
+    } else {
+        if !ctx.yes {
+            eprint!("{text}");
+        }
+        ctx.confirm("Apply this?")?;
+    }
     if plan::load(&ctx.router, &change.ops)? != before {
         return Err(Error::failed(
             "somebody else changed these settings in the meantime; nothing was changed, try again",
@@ -188,7 +197,9 @@ pub fn read_secret(ctx: &Ctx, what: &str, stdin: bool) -> Result<String> {
     }
     if ctx.no_input {
         return Err(Error::need(
-            format!("the {what} is missing; send it on stdin"),
+            format!(
+                "the {what} is missing and nobody can be asked; there is an option to read it from stdin"
+            ),
             &[what],
         ));
     }
@@ -235,7 +246,7 @@ mod tests {
             text.contains("careful") && text.contains("w0.key: (hidden) -> (hidden)"),
             "{text}"
         );
-        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("secret") && !text.contains('\n'), "{text}");
         assert!(r.applied().is_empty() && r.writes().is_empty());
     }
 

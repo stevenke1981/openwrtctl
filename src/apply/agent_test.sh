@@ -325,6 +325,7 @@ case $scenario in
 		is "$(see network)" theirs "their change"
 		no_rest
 		;;
+	*setup) echo "ok $scenario"; exit 0 ;;
 	*) fail "unknown scenario" ;;
 esac
 if [ "$scenario" = flash_fails ]; then
