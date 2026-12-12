@@ -1,5 +1,10 @@
-//! Changing UCI settings without locking the owner out. Owned by the configure work package.
-use crate::error::{Error, Result};
+//! Changing UCI settings without locking the owner out. `docs/safety.md` explains how.
+pub mod plan;
+mod session;
+#[cfg(test)]
+mod shell_tests;
+
+use crate::error::Result;
 use crate::router::Router;
 use serde::Serialize;
 
@@ -34,6 +39,68 @@ pub enum UciOp {
 pub enum UciValue {
     One(String),
     List(Vec<String>),
+}
+
+impl UciValue {
+    /// The values that are stored: UCI drops empty ones.
+    pub fn values(&self) -> Vec<String> {
+        let all = match self {
+            UciValue::One(v) => std::slice::from_ref(v),
+            UciValue::List(v) => v,
+        };
+        all.iter().filter(|v| !v.is_empty()).cloned().collect()
+    }
+}
+
+impl UciOp {
+    pub fn config(&self) -> &str {
+        match self {
+            UciOp::Set { config, .. }
+            | UciOp::Delete { config, .. }
+            | UciOp::Add { config, .. } => config,
+        }
+    }
+    pub fn set(config: &str, section: &str, option: &str, value: impl Into<UciValue>) -> Self {
+        UciOp::Set {
+            config: config.into(),
+            section: section.into(),
+            option: option.into(),
+            value: value.into(),
+        }
+    }
+    pub fn unset(config: &str, section: &str, option: &str) -> Self {
+        UciOp::Delete {
+            config: config.into(),
+            section: section.into(),
+            option: Some(option.into()),
+        }
+    }
+    pub fn remove(config: &str, section: &str) -> Self {
+        UciOp::Delete {
+            config: config.into(),
+            section: section.into(),
+            option: None,
+        }
+    }
+    pub fn add(
+        config: &str,
+        kind: &str,
+        name: Option<&str>,
+        options: Vec<(&str, UciValue)>,
+    ) -> Self {
+        UciOp::Add {
+            config: config.into(),
+            kind: kind.into(),
+            name: name.map(Into::into),
+            options: options.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+        }
+    }
+}
+
+impl From<Vec<String>> for UciValue {
+    fn from(v: Vec<String>) -> Self {
+        UciValue::List(v)
+    }
 }
 
 impl From<&str> for UciValue {
@@ -78,7 +145,7 @@ pub trait Applier: Send + Sync {
 pub struct SafeApplier;
 
 impl Applier for SafeApplier {
-    fn apply(&self, _: &dyn Router, _: &ChangeSet) -> Result<()> {
-        Err(Error::failed("not implemented yet"))
+    fn apply(&self, router: &dyn Router, change: &ChangeSet) -> Result<()> {
+        session::run(router, change, &session::SystemClock::new())
     }
 }

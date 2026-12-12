@@ -1,6 +1,13 @@
+pub mod change;
 pub mod dhcp;
 pub mod firewall;
+mod firewall_show;
+pub mod lan;
 pub mod net;
+mod radio;
 pub mod system;
+pub mod timezone;
 pub mod uci;
+pub mod valid;
 pub mod wifi;
+mod wifi_guest;
