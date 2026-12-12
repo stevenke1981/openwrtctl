@@ -1,8 +1,11 @@
 //! Typed views of router answers that several commands use. Fields can be missing in real
 //! answers, so nothing here fails because of one odd record.
 
+pub mod clients;
+pub mod network;
 pub mod release;
 pub mod uci;
+pub mod wireless;
 
 use serde_json::Value;
 
