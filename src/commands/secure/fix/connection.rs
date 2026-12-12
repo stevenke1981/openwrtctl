@@ -1,12 +1,36 @@
 //! What this connection depends on.
 use super::Plan;
 use crate::commands::secure::facts::{output, required, script};
+use crate::commands::secure::finding::quote;
 use crate::commands::secure::logins::{self, How};
+use crate::commands::secure::zones::tunnel_device;
 use crate::error::Result;
 use crate::model::list;
 use crate::model::uci::Section;
 use crate::router::{Call, Exec};
 use std::net::IpAddr;
+
+/// A VPN bridged into the local network looks local but comes in through the internet side. Its
+/// running connection would even survive the change, and only the next one fail.
+pub fn bridged_vpn(p: &Plan, device: &str) -> Result<Option<String>> {
+    let call = Call::read("network.device", "status").arg("name", device);
+    let answer = required(p.ctx.router.call(&call))?;
+    let Some(status) = answer.known() else {
+        return Ok(Some(format!(
+            "it cannot be ruled out that this connection uses a VPN: {}",
+            answer.reason()
+        )));
+    };
+    let mut members = list(status, "bridge-members")
+        .iter()
+        .filter_map(|m| m.as_str());
+    Ok(members.find(|m| tunnel_device(m)).map(|m| {
+        format!(
+            "the local network includes the VPN device {}, which may need an open port",
+            quote(m)
+        )
+    }))
+}
 
 /// Proves that this computer is not connected through the router's Wi-Fi.
 pub fn wired(p: &Plan, all: &[Section], client: Option<IpAddr>) -> Result<Result<(), String>> {

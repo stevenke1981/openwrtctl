@@ -464,3 +464,20 @@ fn a_rollback_stops_and_says_what_was_done() {
     assert_eq!(r.applied().len(), 1);
     assert!(e.to_string().contains("nothing was changed before"), "{e}");
 }
+
+#[test]
+fn a_vpn_bridged_into_the_lan_is_not_cut_off() {
+    let open = || router().uci("firewall", &open_firewall());
+    for r in [
+        open().on(
+            "network.device",
+            "status",
+            json!({"bridge-members": ["lan1", "tap0"]}),
+        ),
+        open().fails("network.device", "status", 6),
+    ] {
+        let (changes, refused) = summary(&planned(&r.ctx(), &r, &all()));
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(refused.contains(&"wan-input wan".to_string()));
+    }
+}

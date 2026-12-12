@@ -403,7 +403,7 @@ fn keys(file: &str) -> Vec<String> {
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| {
             let words: Vec<&str> = l.split_whitespace().collect();
-            let at = words.iter().position(|w| is_type(&w))?;
+            let at = words.iter().position(is_type)?;
             let blob = words.get(at + 1)?;
             blob.starts_with("AAAA").then(|| {
                 let comment = words[at + 2..].join(" ");

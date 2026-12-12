@@ -89,7 +89,7 @@ impl Ruleset {
             let name = format!("input_{}", z.name);
             let rules = self.chain(&name);
             let verdict = format!("jump {}_from_{}", z.input.name(), z.name);
-            if !rules.iter().any(|l| *l == verdict) {
+            if !rules.contains(&verdict) {
                 return Err(format!(
                     "zone {} does not {} input in the running rules",
                     quote(&z.name),

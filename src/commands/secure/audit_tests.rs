@@ -9,7 +9,10 @@ use serde_json::Value;
 
 pub fn releases() -> Result<Releases> {
     Ok(Releases::parse(
-        r#"{"stable_version": "25.12.6", "versions_list": ["25.12.6", "25.12.5", "24.10.8"]}"#,
+        &serde_json::from_str(
+            r#"{"stable_version": "25.12.6", "versions_list": ["25.12.6", "25.12.5", "24.10.8"]}"#,
+        )
+        .unwrap(),
     )
     .unwrap())
 }
@@ -53,10 +56,7 @@ fn a_good_router_passes() {
     for f in &all {
         let review = matches!(f.id, "ssh-keys" | "guest-network");
         let expected = if review { Status::Info } else { Status::Pass };
-        // The support date depends on the day this runs.
-        if f.id != "release-support" {
-            assert_eq!(f.status, expected, "{f:?}");
-        }
+        assert_eq!(f.status, expected, "{f:?}");
     }
 }
 
@@ -465,6 +465,15 @@ fn releases_and_support() {
         .unwrap()
         .findings;
     assert_eq!(status(&all, "release-update"), [Status::Skip]);
+    assert_eq!(status(&all, "release-support"), [Status::Skip]);
+    // A newer branch is out, whatever date was expected.
+    let newer =
+        || Releases::parse(&json!({"stable_version": "26.12.0", "versions_list": ["25.12.6"]}));
+    let all = audit(&ctx, ctx.router.as_ref(), &items, &newer)
+        .unwrap()
+        .findings;
+    assert_eq!(status(&all, "release-support"), [Status::Fail]);
+    assert_eq!(status(&all, "release-update"), [Status::Pass]);
 }
 
 #[test]

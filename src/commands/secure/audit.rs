@@ -7,7 +7,7 @@ use super::zones::Zones;
 use crate::config::parse_network;
 use crate::context::Ctx;
 use crate::error::Result;
-use crate::model::lifecycle::Releases;
+use crate::firmware::releases::Releases;
 use crate::outcome::Outcome;
 use crate::router::Router;
 use serde_json::json;

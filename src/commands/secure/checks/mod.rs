@@ -20,7 +20,7 @@ use super::running::Ruleset;
 use super::zones::Zones;
 use crate::config::Security;
 use crate::error::Result;
-use crate::model::lifecycle::Releases;
+use crate::firmware::releases::Releases;
 use std::net::IpAddr;
 
 /// What is known about the rules the router really uses.

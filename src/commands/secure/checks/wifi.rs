@@ -49,7 +49,7 @@ pub fn security(s: &Section) -> Security {
 }
 
 /// Networks this router offers, as opposed to those it joins.
-pub fn networks<'a>(all: &'a [Section]) -> Vec<&'a Section> {
+pub fn networks(all: &[Section]) -> Vec<&Section> {
     let off = |name: &str| {
         let device = all
             .iter()
@@ -110,7 +110,7 @@ fn weak(key: &str, ssid: &str) -> Option<(Status, &'static str)> {
     if COMMON.contains(&k.as_str()) || k.contains("openwrt") || k == ssid.to_lowercase() {
         return Some((Status::Fail, "is a common or default one"));
     }
-    if key.chars().all(|c| Some(c) == key.chars().next()) {
+    if key.chars().all(|c| key.starts_with(c)) {
         return Some((Status::Fail, "is a common or default one"));
     }
     let digits = key.bytes().all(|b| b.is_ascii_digit());

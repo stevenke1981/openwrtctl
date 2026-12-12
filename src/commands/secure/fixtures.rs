@@ -134,6 +134,11 @@ pub fn router() -> FakeRouter {
             "dump",
             json!({"interface": interfaces()}),
         )
+        .on(
+            "network.device",
+            "status",
+            json!({"type": "bridge", "bridge-members": ["lan1"]}),
+        )
         .on("uci", "configs", json!({ "configs": configs }))
         .on("uci", "changes", json!({"changes": {}}))
         .on("service", "get_data", json!({}))

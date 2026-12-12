@@ -7,7 +7,7 @@ use crate::commands::secure::logins::{self, Login, MANY_FAILURES};
 use crate::commands::secure::zones::Zones;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
-use crate::model::lifecycle::Releases;
+use crate::firmware::releases::Releases;
 use crate::model::number;
 use crate::outcome::safe;
 use crate::router::{Call, Exec};
@@ -180,7 +180,7 @@ fn rest(
                 seen.unknown.push("new-release".into());
             }
             Ok(list) => {
-                let newest = list.newest_like(version).max(list.stable);
+                let newest = list.newest(&version.branch()).max(Some(list.stable));
                 if let Some(n) = newest.filter(|n| *n > version) {
                     let message = format!("OpenWrt {n} is available, {version} is installed");
                     seen.add(Level::Info, "new-release", &n.to_string(), message);

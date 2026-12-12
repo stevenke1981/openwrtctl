@@ -15,7 +15,7 @@ use crate::apply::{ChangeSet, UciOp};
 use crate::config::Transport;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
-use crate::model::lifecycle::Releases;
+use crate::firmware::releases::Releases;
 use crate::model::uci::{self, Section};
 use crate::outcome::{Outcome, safe};
 use crate::router::{Exec, Router};
@@ -182,11 +182,21 @@ fn plan<'a>(
     let client = facts.session.known().and_then(|s| s.client_address);
     if let Ok(zones) = zones {
         firewall::plan(&mut p, zones, client);
-        if let (true, Path::Risky(why)) = (p.has("firewall"), zones.path(client)) {
-            p.withdraw(
-                "firewall",
-                &format!("{why}; do this from the local network"),
-            );
+        if p.has("firewall") {
+            let risk = match zones.path(client) {
+                Path::Risky(why) => Some(why),
+                Path::Local { interface, .. } => {
+                    let mut all = zones.interfaces.iter();
+                    let device = all.find(|i| i.name == interface).map_or("", |i| &i.device);
+                    connection::bridged_vpn(&p, device)?
+                }
+            };
+            if let Some(why) = risk {
+                p.withdraw(
+                    "firewall",
+                    &format!("{why}; do this from the local network"),
+                );
+            }
         }
     }
     web(&mut p);

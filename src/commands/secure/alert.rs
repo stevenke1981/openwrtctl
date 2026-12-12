@@ -8,7 +8,7 @@ use super::logins;
 use crate::config::state_dir;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
-use crate::model::lifecycle::Releases;
+use crate::firmware::releases::Releases;
 use crate::outcome::{Outcome, safe};
 use collect::Seen;
 use push::Webhook;
@@ -86,7 +86,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
         false => None,
     };
     let send = webhook.as_ref().map(|w| move |body: &Value| w.send(body));
-    let send = send.as_ref().map(|s| s as &dyn Fn(&Value) -> Result<()>);
+    let send = send.as_ref().map(|s| s as &Send);
     let world = World {
         releases: &checks::fetch_releases,
         dir: &state_dir()?,
@@ -96,13 +96,15 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     pass(ctx, args, &world)
 }
 
+type Send<'a> = dyn Fn(&Value) -> Result<()> + 'a;
+
 /// Everything outside of the router, so that tests can replace it.
 struct World<'a> {
     releases: &'a dyn Fn() -> Result<Releases>,
     dir: &'a Path,
     now: i64,
     /// Set with `--push`.
-    send: Option<&'a dyn Fn(&Value) -> Result<()>>,
+    send: Option<&'a Send<'a>>,
 }
 
 fn pass(ctx: &Ctx, args: &Args, world: &World) -> Result<Outcome> {

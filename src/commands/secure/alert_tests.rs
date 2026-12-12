@@ -11,7 +11,7 @@ const T0: i64 = 1_765_000_000;
 
 fn releases() -> Result<Releases> {
     let text = r#"{"stable_version": "25.12.6", "versions_list": ["25.12.6"]}"#;
-    Ok(Releases::parse(text).unwrap())
+    Ok(Releases::parse(&serde_json::from_str(text).unwrap()).unwrap())
 }
 
 fn info(uptime: i64) -> Value {
@@ -75,7 +75,7 @@ impl Bench {
         assert!(r.writes().is_empty() && r.applied().is_empty());
         o
     }
-    /// `level key` of everything but the support date, which depends on today.
+    /// `level key` of every alert.
     fn alerts(&self, r: &FakeRouter, now: i64, push: bool) -> Vec<String> {
         let o = self.pass(r, now, args(push)).unwrap();
         keys(&o.data["alerts"])
@@ -96,7 +96,6 @@ fn args(push: bool) -> Args {
 fn keys(list: &Value) -> Vec<String> {
     let all: Vec<Alert> = serde_json::from_value(list.clone()).unwrap();
     all.iter()
-        .filter(|a| a.subject != "release-support")
         .map(|a| format!("{:?} {}", a.level, a.key()))
         .collect()
 }

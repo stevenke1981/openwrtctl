@@ -2,8 +2,10 @@
 use super::Report;
 use crate::commands::secure::facts::Part;
 use crate::commands::secure::finding::{Status, quote};
+use crate::download::Https;
 use crate::error::Result;
-use crate::model::lifecycle::{Releases, Support, support};
+use crate::firmware::releases::Releases;
+use crate::model::lifecycle::{Support, support};
 
 pub fn check(r: &mut Report, releases: &dyn Fn() -> Result<Releases>) {
     let (support_id, update_id) = ("release-support", "release-update");
@@ -31,43 +33,38 @@ pub fn check(r: &mut Report, releases: &dyn Fn() -> Result<Releases>) {
         );
     };
     let online = releases();
-    let newest = online.as_ref().ok().and_then(|o| o.stable);
+    let newest = online.as_ref().ok().map(|o| o.stable);
     let upgrade = match newest {
         Some(n) if n > version => format!("Upgrade to OpenWrt {n}."),
-        _ => "Upgrade to a supported release.".to_string(),
+        _ => "Upgrade to the newest release.".to_string(),
     };
-    let today = jiff::ZonedDateTime::now().date();
-    match support(version, today) {
-        Support::Until(end) => {
-            let found = format!(
-                "OpenWrt {} gets security fixes until {end}",
-                version.branch()
-            );
+    let branch = version.branch();
+    match support(
+        version,
+        online.as_ref().ok(),
+        jiff::ZonedDateTime::now().date(),
+    ) {
+        Support::Current => {
+            let found = format!("OpenWrt {branch} is the branch that gets security fixes");
             r.add(support_id, "", Status::Pass, found, "");
         }
         Support::Ended(end) => {
-            let branch = version.branch();
-            let found = format!("OpenWrt {branch} has had no security fixes since {end}");
+            let why = match (end, newest) {
+                (Some(end), _) => format!("since {end}"),
+                (None, Some(n)) if n > version => {
+                    format!("since {} was published", n.branch())
+                }
+                _ => "for years".into(),
+            };
+            let found = format!("OpenWrt {branch} gets no security fixes any more, {why}");
             r.add(support_id, "", Status::Fail, found, upgrade);
         }
-        Support::TooOld => {
-            let found = format!("OpenWrt {version} has had no security fixes for years");
-            r.add(support_id, "", Status::Fail, found, upgrade);
-        }
-        Support::ProjectedEndPassed(end) => {
-            let found = format!(
-                "OpenWrt {} was planned to get security fixes until {end}",
-                version.branch()
-            );
-            let todo =
-                "Look at https://openwrt.org/docs/guide-developer/security for the final date.";
-            r.add(support_id, "", Status::Warn, found, todo);
-        }
-        Support::Unknown => {
-            r.skip(
-                support_id,
-                format!("OpenWrt {version} is newer than this program"),
-            );
+        Support::Unknown => r.skip(
+            support_id,
+            "support ends with the next major release, and the list of releases cannot be read",
+        ),
+        Support::Unpublished => {
+            r.skip(support_id, "the list of releases does not have this branch");
         }
     }
     match online {
@@ -75,7 +72,7 @@ pub fn check(r: &mut Report, releases: &dyn Fn() -> Result<Releases>) {
             update_id,
             format!("the list of releases cannot be read: {e}"),
         ),
-        Ok(list) => match list.newest_like(version) {
+        Ok(list) => match list.newest(&version.branch()) {
             Some(n) if n > version => {
                 let found = format!("OpenWrt {version} is installed, {n} has newer fixes");
                 r.add(
@@ -97,21 +94,5 @@ pub fn check(r: &mut Report, releases: &dyn Fn() -> Result<Releases>) {
 
 /// Asks openwrt.org. Says nothing about the router or its owner.
 pub fn fetch() -> Result<Releases> {
-    use crate::error::Error;
-    use std::io::Read;
-    let failed = |e: reqwest::Error| Error::failed(e.without_url().to_string());
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(concat!("openwrtctl/", env!("CARGO_PKG_VERSION")))
-        .https_only(true)
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(failed)?;
-    let answer = client
-        .get(Releases::URL)
-        .send()
-        .and_then(|a| a.error_for_status())
-        .map_err(failed)?;
-    let mut text = String::new();
-    answer.take(1 << 20).read_to_string(&mut text)?;
-    Releases::parse(&text).ok_or_else(|| Error::failed("the answer is not the list of releases"))
+    Releases::load(&Https)
 }
