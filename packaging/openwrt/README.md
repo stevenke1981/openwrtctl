@@ -121,8 +121,8 @@ the commit, installs missing build tools with `apt-get` (through `sudo`), and pr
 
 ## Test in a container
 
-`test-install.sh` runs inside an OpenWrt root file system (Docker images `openwrt/rootfs`, x86_64
-only here). It needs two packages of the same build with different release numbers. It installs
+`test-install.sh` runs inside an OpenWrt root file system (Docker images `openwrt/rootfs`; CI runs it for
+x86_64 and, under qemu, aarch64_generic, on 24.10 and 25.12; see `.github/workflows/router.yml`). It needs two packages of the same build with different release numbers. It installs
 the first, checks the binary, the conffile and `openwrtctl config path`, changes `config.toml`,
 upgrades to the second, checks that the change stayed and that `sysupgrade -l` lists the file, then
 removes the package. A check that cannot run in the container is reported as SKIPPED and fails the
@@ -134,9 +134,9 @@ for release in 1 2; do
     --target x86_64-unknown-linux-musl --version 0.2.0 --release $release --arch x86_64 \
     --format both --out dist
 done
-docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86_64-24.10.8 sh packaging/openwrt/test-install.sh \
+docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86-64-24.10.8 sh packaging/openwrt/test-install.sh \
   dist/openwrtctl_0.2.0-r1_x86_64.ipk dist/openwrtctl_0.2.0-r2_x86_64.ipk
-docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86_64-25.12.6 sh packaging/openwrt/test-install.sh \
+docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86-64-25.12.6 sh packaging/openwrt/test-install.sh \
   dist/openwrtctl-0.2.0-r1_x86_64.apk dist/openwrtctl-0.2.0-r2_x86_64.apk
 ```
 
@@ -146,7 +146,8 @@ docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86_64-25.12.6 sh packaging/op
   page before you install it.
 - **Not in the OpenWrt feeds.** `opkg upgrade` and `apk upgrade` do not find new versions; install
   the new file by hand. Images from the Firmware Selector or Attended Sysupgrade cannot include it.
-- **Size.** The package holds one static binary of several megabytes. Check the free space first
+- **Size.** The package holds one static binary of 4 to 6 MB (MIPS is the largest). Check the free space first
   with `df -h /overlay`.
-- **Not tested on routers.** Nothing here has run on real hardware. `test-install.sh` can check
-  only the x86_64 packages, in a container; the other architectures are packed the same way.
+- **Not tested on routers.** Nothing here has run on real hardware. CI installs, upgrades and removes the
+  x86_64 and aarch64_generic packages in OpenWrt containers; the binaries of the other architectures
+  only ran `openwrtctl --version` under qemu-user.

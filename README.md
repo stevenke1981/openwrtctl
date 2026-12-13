@@ -56,6 +56,27 @@ cargo install --path .
 
 Supported routers: OpenWrt 24.10 (`opkg`) and 25.12 (`apk`).
 
+### On the router itself
+
+openwrtctl can also run on the router, with the router's own shell instead of SSH
+(`transport = "local"`). The releases page has packages for the common router CPUs: `.ipk` for
+OpenWrt 24.10 and `.apk` for 25.12. Find your architecture with
+`. /etc/openwrt_release; echo $DISTRIB_ARCH`, copy the matching file to `/tmp` on the router, then:
+
+```
+opkg install /tmp/openwrtctl_VERSION-r1_ARCH.ipk                    # 24.10
+apk add --allow-untrusted /tmp/openwrtctl-VERSION-r1_ARCH.apk       # 25.12 (packages are not signed)
+openwrtctl doctor
+openwrtctl status
+```
+
+The package installs `/etc/openwrtctl/config.toml` with `transport = "local"`. A change that could
+cut your access is confirmed only by you, after you have opened a new connection, because a
+connection from the router to itself proves nothing; see [docs/safety.md](docs/safety.md). The
+packages were installed, upgraded and removed in OpenWrt root file system containers (x86_64 and
+aarch64) by CI only; nothing has run on a real router. Architectures, building and limits:
+[packaging/openwrt/README.md](packaging/openwrt/README.md).
+
 ## First connection over SSH with a key
 
 openwrtctl runs your system's `ssh` program, so your keys, agent, aliases and known hosts just

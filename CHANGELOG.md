@@ -5,6 +5,21 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `transport = "local"` and `setup --local`: openwrtctl runs on the router itself with the router's
+  own shell. A change that could cut access is confirmed only by a person who has opened a new
+  connection; `--no-input` refuses such changes. `reboot`, `upgrade install` and `backup restore`
+  say that openwrtctl ends with the router instead of waiting for it.
+- System-wide configuration `/etc/openwrtctl/config.toml`, read when there is no other file.
+- OpenWrt packages: `.ipk` (OpenWrt 24.10, opkg) and `.apk` (OpenWrt 25.12, apk-tools v3) for
+  x86, ARM, AArch64 and MIPS routers, built by `packaging/openwrt/` and attached to releases.
+
+### Changed
+
+- The TLS cryptography is chosen by the features `aws-lc` (default) and `ring` (router packages);
+  `keyring` is an optional default feature.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

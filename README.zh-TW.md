@@ -50,6 +50,24 @@ cargo install --path .
 
 支援的路由器：OpenWrt 24.10（`opkg`）與 25.12（`apk`）。
 
+### 直接裝在路由器上
+
+openwrtctl 也可以在路由器上執行，改用路由器自己的 shell 而不經 SSH（`transport = "local"`）。
+發行頁面有常見路由器 CPU 的套件：OpenWrt 24.10 用 `.ipk`，25.12 用 `.apk`。先用
+`. /etc/openwrt_release; echo $DISTRIB_ARCH` 查出架構，把對應的檔案複製到路由器的 `/tmp`，然後：
+
+```
+opkg install /tmp/openwrtctl_VERSION-r1_ARCH.ipk                    # 24.10
+apk add --allow-untrusted /tmp/openwrtctl-VERSION-r1_ARCH.apk       # 25.12（套件沒有簽章）
+openwrtctl doctor
+openwrtctl status
+```
+
+套件會安裝 `/etc/openwrtctl/config.toml`，內容是 `transport = "local"`。可能切斷連線的變更只能由你本人確認：
+你要先開一條新連線試過，因為路由器連自己證明不了什麼，詳見 [docs/safety.md](docs/safety.md)。這些套件只在
+CI 的 OpenWrt root file system 容器（x86_64 與 aarch64）裡安裝、升級與移除過，從未在真實路由器上執行。架構、編譯方式與限制見
+[packaging/openwrt/README.md](packaging/openwrt/README.md)。
+
 ## 第一次以 SSH 金鑰連線
 
 openwrtctl 會執行系統上的 `ssh` 程式，所以你原有的金鑰、agent、別名與 known_hosts 都能直接使用，
