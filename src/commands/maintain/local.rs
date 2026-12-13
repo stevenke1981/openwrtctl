@@ -181,19 +181,53 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    /// SYSTEM and the administrators may stay: they can read every file anyway. A process that
+    /// runs as an administrator (CI) gives them to its new files itself, not by inheritance.
     #[cfg(windows)]
     #[test]
     fn only_the_owner_can_read_it() {
+        use std::process::Command;
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("b");
         write_private(&f, b"x", false).unwrap();
-        let out = std::process::Command::new("icacls")
-            .arg(&f)
+        let who = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
             .output()
             .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert_eq!(text.matches(":(").count(), 1, "{text}");
-        assert!(text.contains(":(F)"), "{text}");
+        let who = String::from_utf8_lossy(&who.stdout).into_owned();
+        let me = who.trim().rsplit('"').nth(1).unwrap().to_string();
+        assert!(me.starts_with("S-1-"), "{who}");
+        // UTF-16 text: the file name, then the access list in SDDL, with SIDs instead of names
+        // that depend on the language of Windows.
+        let saved = d.path().join("acl");
+        let out = Command::new("icacls")
+            .arg(&f)
+            .arg("/save")
+            .arg(&saved)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let bytes = std::fs::read(&saved).unwrap();
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        let dacl = text.lines().nth(1).unwrap_or_default().trim();
+        assert!(dacl.starts_with("D:P"), "inherits from its folder: {text}");
+        let entries: Vec<Vec<&str>> = dacl
+            .split('(')
+            .skip(1)
+            .map(|e| e.trim_end_matches(')').split(';').collect())
+            .collect();
+        assert!(!entries.is_empty(), "{text}");
+        for e in &entries {
+            assert!(e.len() == 6 && e[0] == "A", "{text}");
+            assert!([me.as_str(), "SY", "BA"].contains(&e[5]), "{text}");
+        }
+        assert!(entries.iter().any(|e| e[2] == "FA" && e[5] == me), "{text}");
     }
 
     #[test]

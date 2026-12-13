@@ -274,8 +274,10 @@ fn large_input_and_output() {
         .exec(&Exec::read(["cat"]).stdin(data.clone()))
         .unwrap();
     assert!(out.stdout == data);
-    let endless = Exec::read(["sh", "-c", "while :; do cat \"$0\"; done", "/proc/version"]);
-    if cfg!(target_os = "linux") {
+    // `yes` reaches the limit in a moment. A shell loop that starts a program for every line
+    // needed more than the 30 seconds of the time limit on a CI runner.
+    let endless = Exec::read(["yes", "endless output"]);
+    if cfg!(unix) {
         let e = router.exec(&endless).unwrap_err();
         assert!(e.to_string().contains("16 MiB"), "{e}");
     }

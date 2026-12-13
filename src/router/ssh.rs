@@ -182,13 +182,17 @@ impl SshRouter {
         answer(call, out.exit, &out.stdout, &out.stderr)
     }
 
-    /// Ends the connection that other calls share, if there is one.
+    /// Ends the connection that other calls share, if there is one. A host that `check` refuses
+    /// never had a connection, and starting `ssh` with it is exactly what `check` prevents.
     fn close_shared(&self) {
         let args = self.sharing();
         if !self.share.swap(false, Ordering::Relaxed) || self.sockets.is_none() {
             return;
         }
         let d = &self.destination;
+        if d.check().is_err() {
+            return;
+        }
         let mut command = process::quiet(&d.program);
         command.args(args).args(["-O", "exit", "--", &d.host]);
         let _ = process::run(&mut command, vec![], Duration::from_secs(5), None);

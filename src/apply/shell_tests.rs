@@ -7,7 +7,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// `None` when this computer cannot play the router. `OPENWRTCTL_TEST_SH` names another shell:
+/// CI runs these tests once more with BusyBox, whose applets come first in `PATH` then.
 fn shell() -> Option<PathBuf> {
+    // The agent reads `/proc/uptime` and `/proc/PID` of the router, which always runs Linux.
+    // macOS has no `/proc` (Git for Windows emulates it), so the agent cannot run there.
+    if cfg!(unix) && !cfg!(target_os = "linux") {
+        eprintln!("skipped: the router's agent needs the /proc of Linux");
+        return None;
+    }
+    if let Some(sh) = std::env::var_os("OPENWRTCTL_TEST_SH") {
+        return Some(sh.into());
+    }
     let candidates = [
         "dash",
         "sh",
@@ -31,6 +42,14 @@ fn unix(path: &Path) -> String {
     }
 }
 
+/// `PATH` with the folder of `sh` first, when `sh` was found by its full path.
+fn search_path(sh: &Path) -> Option<std::ffi::OsString> {
+    let dir = sh.parent().filter(|d| d.is_absolute())?;
+    let rest = std::env::var_os("PATH").unwrap_or_default();
+    let folders = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest));
+    Some(std::env::join_paths(folders).unwrap())
+}
+
 #[test]
 fn the_watchdog_decides_correctly_in_every_scenario() {
     let Some(sh) = shell() else {
@@ -38,7 +57,10 @@ fn the_watchdog_decides_correctly_in_every_scenario() {
             eprintln!("skipped: Git Bash is not installed");
             return;
         }
-        panic!("there is no sh");
+        if cfg!(target_os = "linux") {
+            panic!("there is no sh");
+        }
+        return;
     };
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/apply");
     let script = source.join("agent_test.sh");
@@ -50,10 +72,7 @@ fn the_watchdog_decides_correctly_in_every_scenario() {
         .collect();
     assert!(scenarios.len() >= 16, "{scenarios:?}");
     let folder = tempfile::tempdir().unwrap();
-    let mut path = std::env::var("PATH").unwrap_or_default();
-    if let Some(dir) = sh.parent().filter(|d| d.is_absolute()) {
-        path = format!("{};{path}", dir.display());
-    }
+    let path = search_path(&sh).unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
     let running: Vec<_> = scenarios
         .iter()
         .map(|s| {
@@ -102,16 +121,12 @@ impl Router for ShellRouter {
             .iter()
             .map(|a| a.replace("/var/run/", &format!("{t}/var/run/")));
         let stdin = String::from_utf8_lossy(&exec.stdin).replace("\nR=\n", &format!("\nR={t}\n"));
-        let bin = self.sh.parent().filter(|d| d.is_absolute());
         let script = r#"PATH="$T/bin:$PATH"; export PATH; exec "$SH" "$@""#;
         let mut child = Command::new(&self.sh)
             .args(["-c", script, "sh"])
             .args(argv)
             .envs([("T", t.clone()), ("SH", unix(&self.sh))])
-            .envs(bin.map(|d| {
-                let path = std::env::var("PATH").unwrap_or_default();
-                ("PATH", format!("{};{path}", d.display()))
-            }))
+            .envs(search_path(&self.sh).map(|p| ("PATH", p)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -148,9 +163,8 @@ fn the_applier_and_the_agent_understand_each_other() {
         ]
         .map(|p| unix(p)),
     );
-    if let Some(dir) = sh.parent().filter(|d| d.is_absolute()) {
-        let path = std::env::var("PATH").unwrap_or_default();
-        setup.env("PATH", format!("{};{path}", dir.display()));
+    if let Some(path) = search_path(&sh) {
+        setup.env("PATH", path);
     }
     assert!(setup.arg("setup").output().unwrap().status.success());
     let folder = temporary.path().join("setup");
