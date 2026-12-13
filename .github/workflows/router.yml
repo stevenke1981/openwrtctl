@@ -228,7 +228,7 @@ jobs:
           echo "APK=$apk" >> "$GITHUB_ENV"
       - name: Build the packages
         env:
-          ALL: false # TEMP until arches.txt has i686
+          ALL: ${{ needs.plan.outputs.all }}
           INSTALL: ${{ needs.plan.outputs.install }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
