@@ -315,5 +315,5 @@ jobs:
           new=$(ls pkgs/test/*-r2_"$ARCH.$FORMAT")
           echo "old: $old"
           echo "new: $new"
-          docker run --rm --platform "$PLATFORM" -v "$PWD:/w" -w /w "$IMAGE" \
+          docker run --rm -e OPENWRTCTL_OLD_BINARY=1 --platform "$PLATFORM" -v "$PWD:/w" -w /w "$IMAGE" \
             sh packaging/openwrt/test-install.sh "$old" "$new"
