@@ -1,9 +1,9 @@
 #!/bin/sh
 # Install, upgrade and remove the openwrtctl package inside an OpenWrt root file system, e.g.
 #
-#   docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86_64-24.10.8 \
+#   docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86-64-24.10.8 \
 #     sh packaging/openwrt/test-install.sh out/openwrtctl_0.1.0-r1_x86_64.ipk out/openwrtctl_0.1.0-r2_x86_64.ipk
-#   docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86_64-25.12.6 \
+#   docker run --rm -v "$PWD:/w" -w /w openwrt/rootfs:x86-64-25.12.6 \
 #     sh packaging/openwrt/test-install.sh out/openwrtctl-0.1.0-r1_x86_64.apk out/openwrtctl-0.1.0-r2_x86_64.apk
 #
 # OLD and NEW are the same build packaged with two release numbers (NEW higher). The package
