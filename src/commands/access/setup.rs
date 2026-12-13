@@ -1,10 +1,297 @@
+use super::{config, config_text, trust};
+use crate::config::{Config, Http, Source, Ssh, Transport};
 use crate::context::Ctx;
+use crate::credentials::{Credentials, from_env};
 use crate::error::{Error, Result};
-use crate::outcome::Outcome;
+use crate::model::release::Board;
+use crate::outcome::{Outcome, safe};
+use crate::router::http::{HttpRouter, host_port, url};
+use crate::router::ssh::SshRouter;
+use crate::router::ssh_target::{Destination, check_host, ssh_program};
+use crate::router::{Router, SessionInfo};
+use crate::secret::Secret;
+use serde_json::json;
 
+/// Nothing is saved unless the connection works. Other settings in the file stay as they are.
 #[derive(Debug, clap::Args)]
-pub struct Args {}
+pub struct Args {
+    /// Address, host name, or an alias from your SSH configuration
+    pub host: Option<String>,
+    /// User on the router
+    #[arg(long)]
+    pub user: Option<String>,
+    /// Port of SSH, or of HTTPS with --http
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: Option<u16>,
+    /// Private key for SSH
+    #[arg(long, value_name = "FILE", conflicts_with = "http")]
+    pub key: Option<String>,
+    /// Use the ubus HTTP API with a password instead of SSH
+    #[arg(long)]
+    pub http: bool,
+    /// Program and arguments that print the password; give it last
+    #[arg(long, num_args = 1.., allow_hyphen_values = true, value_name = "PROGRAM",
+          requires = "http", conflicts_with_all = ["keyring", "env"])]
+    pub password_command: Option<Vec<String>>,
+    /// Keep the password in the system's credential store
+    #[arg(long, requires = "http", conflicts_with = "env")]
+    pub keyring: bool,
+    /// Take the password from OPENWRTCTL_PASSWORD every time
+    #[arg(long, requires = "http")]
+    pub env: bool,
+}
 
-pub fn run(_ctx: &Ctx, _args: &Args) -> Result<Outcome> {
-    Err(Error::failed("not implemented yet"))
+pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
+    let new = plan(ctx, args)?;
+    let mut to_store = None;
+    let (session, board) = match new.router.transport {
+        Transport::Ssh => over_ssh(ctx, &new)?,
+        Transport::Http => {
+            let host = host_port(&url(&new)?);
+            let credentials = Credentials::new(&new, &host, ctx.no_input);
+            if args.keyring {
+                let password = match from_env()? {
+                    Some(p) => p,
+                    None => credentials.asked(" and OPENWRTCTL_PASSWORD is not set")?,
+                };
+                let found = test(&HttpRouter::with_password(&new, password.clone(), None))?;
+                to_store = Some((credentials, password));
+                found
+            } else {
+                test(&HttpRouter::new(&new, ctx.no_input)?)?
+            }
+        }
+    };
+    save(ctx, &new, to_store, &session, board)
+}
+
+/// The configuration to try. Settings of another router are not carried over to a new one.
+fn plan(ctx: &Ctx, args: &Args) -> Result<Config> {
+    let old = &ctx.config;
+    let mut new = old.clone();
+    new.router.transport = match args.http {
+        true => Transport::Http,
+        false => Transport::Ssh,
+    };
+    let mut missing = vec![];
+    match &args.host {
+        Some(h) => new.router.host = h.clone(),
+        None if !ctx.no_input => new.router.host = ask("Address of the router: ")?,
+        None => missing.push("host"),
+    }
+    if args.env && from_env()?.is_none() {
+        missing.push("password");
+    }
+    if args.keyring && ctx.no_input && from_env()?.is_none() {
+        missing.push("password");
+    }
+    if !missing.is_empty() {
+        return Err(Error::need(
+            format!(
+                "missing: {}. The host is the first argument; the password comes from \
+                 OPENWRTCTL_PASSWORD here",
+                missing.join(", ")
+            ),
+            &missing,
+        ));
+    }
+    check_host(&new.router.host)?;
+    if new.router.host != old.router.host {
+        new.ssh = Ssh::default();
+        new.http = Http {
+            keyring_service: old.http.keyring_service.clone(),
+            ..Default::default()
+        };
+    }
+    if args.http {
+        if let Some(user) = &args.user {
+            new.http.username = user.clone();
+        }
+        if let Some(port) = args.port {
+            new.http.url.clear();
+            let mut address = url(&new)?;
+            address
+                .set_port(Some(port))
+                .map_err(|()| Error::Usage("this address cannot have a port".into()))?;
+            new.http.url = address.into();
+        }
+        if let Some(command) = &args.password_command {
+            new.http.password_command = command.clone();
+            new.http.source = Source::Command;
+        } else if args.keyring {
+            new.http.source = Source::Keyring;
+        } else if args.env {
+            new.http.source = Source::Env;
+        }
+        url(&new)?;
+    } else {
+        if let Some(user) = &args.user {
+            new.ssh.user = user.clone();
+        }
+        if let Some(port) = args.port {
+            new.ssh.port = port;
+        }
+        if let Some(key) = &args.key {
+            new.ssh.key_file = key.clone();
+        }
+    }
+    Ok(new)
+}
+
+fn ask(question: &str) -> Result<String> {
+    use std::io::Write;
+    eprint!("{question}");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim().to_string())
+}
+
+type Found = (SessionInfo, Option<Board>);
+
+fn over_ssh(ctx: &Ctx, new: &Config) -> Result<Found> {
+    let connect = || test(&SshRouter::new(new, ctx.no_input)?);
+    match connect() {
+        Err(Error::NeedInput { missing, .. }) if missing == ["host_key"] => {
+            trust::ssh(ctx, &Destination::new(new, ssh_program()), false)?;
+            connect()
+        }
+        other => other,
+    }
+}
+
+/// Signs in and asks what this is. An account that may not read that is still a working one.
+fn test(router: &dyn Router) -> Result<Found> {
+    let session = router.session()?;
+    match Board::load(router) {
+        Ok(b) => Ok((session, Some(b))),
+        Err(Error::Ubus { code: 6, .. }) => Ok((session, None)),
+        Err(e) => Err(e),
+    }
+}
+
+fn save(
+    ctx: &Ctx,
+    new: &Config,
+    to_store: Option<(Credentials, Secret)>,
+    session: &SessionInfo,
+    board: Option<Board>,
+) -> Result<Outcome> {
+    let file = config::file(&ctx.config)?;
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(Error::failed(format!(
+                "cannot read {}: {e}",
+                file.display()
+            )));
+        }
+    };
+    let always = [("router", "host"), ("router", "transport")];
+    let (edited, comments_lost) = config_text::update(&text, &ctx.config, new, &always)?;
+    if let Some((credentials, password)) = to_store {
+        credentials.store(&password)?;
+    }
+    let mut backup = None;
+    if comments_lost {
+        let copy = file.with_extension("toml.bak");
+        crate::config::write_private(&copy, &text)?;
+        backup = Some(copy.display().to_string());
+    }
+    crate::config::write_private(&file, &edited)?;
+    let mut saved = Config::load(Some(&file))?;
+    saved.file = new.file.clone();
+    if saved != *new {
+        return Err(Error::failed(format!(
+            "{} does not contain what was written to it",
+            file.display()
+        )));
+    }
+    let what = match &board {
+        Some(b) => format!(
+            "{} ({}), {} {}",
+            safe(&b.hostname),
+            safe(&b.model),
+            safe(&b.distribution),
+            safe(&b.version)
+        ),
+        None => "the router; this user may not read its model".into(),
+    };
+    let mut text = format!(
+        "Connected to {what} as {} over {}.\nSaved to {}\n",
+        safe(&session.user),
+        session.transport,
+        file.display()
+    );
+    if let Some(b) = &backup {
+        text += &format!("Comments could not be kept; the old file is {b}\n");
+    }
+    let data = json!({
+        "session": session,
+        "board": board,
+        "file": file.display().to_string(),
+        "backup": backup,
+    });
+    Ok(Outcome::new(data, text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::FakeRouter;
+
+    fn args(line: &[&str]) -> Args {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: Args,
+        }
+        Line::try_parse_from([&["x"], line].concat()).unwrap().args
+    }
+
+    #[test]
+    fn settings_of_another_router_are_dropped() {
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config.router.host = "192.0.2.1".into();
+        ctx.config.ssh.port = 2222;
+        ctx.config.alert.max_celsius = 70;
+        let same = plan(&ctx, &args(&["192.0.2.1", "--user", "admin"])).unwrap();
+        assert_eq!((same.ssh.port, same.ssh.user.as_str()), (2222, "admin"));
+        let other = plan(&ctx, &args(&["192.0.2.2"])).unwrap();
+        assert_eq!((other.ssh.port, other.alert.max_celsius), (0, 70));
+    }
+
+    #[test]
+    fn http_settings() {
+        let ctx = FakeRouter::new().ctx();
+        let line = [
+            "2001:db8::1",
+            "--http",
+            "--port",
+            "8443",
+            "--password-command",
+            "pass",
+            "-x",
+        ];
+        let new = plan(&ctx, &args(&line)).unwrap();
+        assert_eq!(new.http.url, "https://[2001:db8::1]:8443/ubus");
+        assert_eq!(new.http.password_command, ["pass", "-x"]);
+        assert_eq!(new.http.source, Source::Command);
+    }
+
+    #[test]
+    fn a_missing_or_wrong_host_is_found_before_connecting() {
+        let ctx = FakeRouter::new().ctx();
+        let e = plan(&ctx, &args(&[])).unwrap_err();
+        assert_eq!(e.to_json()["error"]["missing"][0], "host");
+        assert_eq!(
+            plan(&ctx, &args(&["a/b", "--http"]))
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        assert_eq!(plan(&ctx, &args(&["a b"])).unwrap_err().exit_code(), 2);
+    }
 }
