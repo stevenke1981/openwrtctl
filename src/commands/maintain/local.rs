@@ -222,12 +222,14 @@ mod tests {
             .skip(1)
             .map(|e| e.trim_end_matches(')').split(';').collect())
             .collect();
+        // SDDL writes the built-in Administrator account (RID 500, the CI user) as `LA`.
+        let mine = |sid: &str| sid == me || (sid == "LA" && me.ends_with("-500"));
         assert!(!entries.is_empty(), "{text}");
         for e in &entries {
             assert!(e.len() == 6 && e[0] == "A", "{text}");
-            assert!([me.as_str(), "SY", "BA"].contains(&e[5]), "{text}");
+            assert!(mine(e[5]) || ["SY", "BA"].contains(&e[5]), "{text}");
         }
-        assert!(entries.iter().any(|e| e[2] == "FA" && e[5] == me), "{text}");
+        assert!(entries.iter().any(|e| e[2] == "FA" && mine(e[5])), "{text}");
     }
 
     #[test]
