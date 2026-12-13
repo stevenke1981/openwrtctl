@@ -9,8 +9,8 @@
 # OLD and NEW are the same build packaged with two release numbers (NEW higher). The package
 # manager of the root file system decides the format: opkg (.ipk, 24.10) or apk (.apk, 25.12).
 #
-# Set OPENWRTCTL_OLD_BINARY=1 for a binary that does not read /etc/openwrtctl/config.toml yet:
-# then `openwrtctl config path` only warns.
+# A check that cannot run in the container (sysupgrade -l) is reported as SKIPPED and makes the
+# script fail, unless OPENWRTCTL_ALLOW_SKIP=1: then the last line is "PASSED (skipped: ...)".
 #
 # It installs and removes packages: it runs only in a container (/.dockerenv), unless
 # OPENWRTCTL_TEST_HERE=1. BusyBox ash: POSIX sh only. Exits non-zero at the first failed check.
@@ -23,6 +23,11 @@ marker="# changed by test-install.sh"
 
 step() { echo "==> $*"; }
 ok() { echo "    ok: $*"; }
+skipped=''
+skip() {
+	echo "    SKIPPED: $*"
+	skipped="${skipped:+$skipped; }$*"
+}
 fail() {
 	echo "FAILED: $*" >&2
 	exit 1
@@ -106,10 +111,7 @@ path=$(
 rmdir "$home"
 case $path in
 *"$conf"*) ok "config path: $path" ;;
-*)
-	[ "${OPENWRTCTL_OLD_BINARY:-0}" = 1 ] || fail "config path does not show $conf: $path"
-	echo "    warning: config path shows: $path (OPENWRTCTL_OLD_BINARY=1)"
-	;;
+*) fail "config path does not show $conf: $path" ;;
 esac
 
 step "change $conf, then upgrade to $(basename "$new")"
@@ -128,7 +130,7 @@ if list=$(sysupgrade -l 2>/dev/null); then
 	echo "$list" | grep -qx "$conf" || fail "sysupgrade -l does not list the changed $conf"
 	ok "sysupgrade -l lists $conf"
 else
-	echo "    skipped: sysupgrade -l does not run in this container"
+	skip "sysupgrade -l does not run in this container"
 fi
 
 step "remove $name"
@@ -140,4 +142,10 @@ if [ -e $conf ]; then
 	echo "    note: the changed $conf stays, as $pm keeps changed configuration files"
 fi
 
-echo "PASSED: $name on OpenWrt $DISTRIB_RELEASE with $pm"
+if [ -n "$skipped" ]; then
+	[ "${OPENWRTCTL_ALLOW_SKIP:-0}" = 1 ] ||
+		fail "checks skipped: $skipped (OPENWRTCTL_ALLOW_SKIP=1 accepts that)"
+	echo "PASSED (skipped: $skipped): $name on OpenWrt $DISTRIB_RELEASE with $pm"
+else
+	echo "PASSED: $name on OpenWrt $DISTRIB_RELEASE with $pm"
+fi
