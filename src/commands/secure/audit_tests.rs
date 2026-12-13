@@ -552,6 +552,19 @@ fn custom_rules_cannot_be_judged() {
 }
 
 #[test]
+fn a_stopped_firewall4_fails_and_fw3_is_not_compared() {
+    use crate::commands::secure::facts::FIREWALL;
+    let stopped = router().prints(&["nft"], "table inet filter {\n}\n");
+    let all = findings(&stopped);
+    assert_eq!(status(&all, "firewall-running"), [Status::Fail]);
+    let all = findings(&stopped.prints(&["sh", "-c", FIREWALL], "fw3\n"));
+    assert_eq!(status(&all, "firewall-running"), [Status::Skip]);
+    let f = all.iter().find(|f| f.id == "firewall-running").unwrap();
+    assert!(f.found.contains("fw3 (iptables) firewall"), "{}", f.found);
+    assert_eq!(status(&all, "wan-input"), [Status::Skip]);
+}
+
+#[test]
 fn port_forwards_of_other_tables_are_not_called_closed() {
     let docker = "table ip nat {\n\tchain DOCKER {\n\t\tiifname != \"docker0\" tcp dport 22 \
         dnat to 172.17.0.2:22\n\t}\n}\n";

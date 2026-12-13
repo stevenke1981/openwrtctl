@@ -28,7 +28,8 @@ An item only passes when its settings are in use. Firewall items pass only when 
 loaded (`nft list ruleset`) match the settings, so a stopped firewall never looks safe. Rules of
 other tables that forward ports, such as those of Docker, make the firewall items `skip`: firewall4
 lets such connections through as soon as it has one port forward of its own. Settings with unsaved
-changes do not pass either. Over the HTTP connection the running rules often cannot be read; the
+changes do not pass either. On a router with the old fw3 (iptables) firewall the running rules
+cannot be compared, so the firewall items are `skip` there. Over the HTTP connection the running rules often cannot be read; the
 firewall items are then `skip`.
 
 ## Items

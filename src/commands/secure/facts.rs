@@ -74,6 +74,9 @@ FILENAME == "/etc/shadow" { shadow[$1] = state($2); next }
 pub const ROOT_KEYS: &str = r#"[ -e /etc/dropbear/authorized_keys ] || exit 0
 cat /etc/dropbear/authorized_keys"#;
 
+/// Only firewall4 installs `/sbin/fw4`; it also links `/sbin/fw3` to it. The packages conflict.
+pub const FIREWALL: &str = "[ -e /sbin/fw4 ] && echo fw4; [ -e /sbin/fw3 ] && echo fw3; exit 0";
+
 /// `$1` starts the name of each file. It is random, so the content of a file cannot pose as it.
 pub const STARTUP: &str = r#"for f in /etc/rc.local /etc/crontabs/*; do
 [ -f "$f" ] || continue
@@ -148,6 +151,8 @@ pub struct Facts {
     pub sockets: Part<Vec<Socket>>,
     /// `nft list ruleset`: other tables can forward ports too.
     pub ruleset: Part<String>,
+    /// Whether the router has the old firewall, fw3 with iptables, instead of firewall4.
+    pub fw3: Part<bool>,
     pub accounts: Part<Vec<Account>>,
     /// Type and comment of each key that may sign in as root.
     pub root_keys: Part<Vec<String>>,
@@ -196,6 +201,10 @@ impl Facts {
             },
             sockets: output(router, &Exec::read(["netstat", "-lntupW"]))?.parsed(sockets),
             ruleset: output(router, &Exec::read(["nft", "list", "ruleset"]))?,
+            fw3: output(router, &script(FIREWALL))?.parsed(|t| {
+                let has = |name: &str| t.lines().any(|l| l.trim() == name);
+                Ok(has("fw3") && !has("fw4"))
+            }),
             accounts: output(router, &script(ACCOUNTS))?.parsed(accounts),
             root_keys: output(router, &script(ROOT_KEYS))?.parsed(|t| Ok(keys(t))),
             startup: startup_files(router)?,

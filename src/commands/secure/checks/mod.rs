@@ -53,6 +53,14 @@ pub fn run(
             let rules = Ruleset::parse(text);
             let outside = rules.outside();
             match rules.verify(z, facts) {
+                Err(_) if !rules.has_fw4() && facts.fw3 != Part::Known(false) => {
+                    Running::Unknown(match &facts.fw3 {
+                        Part::Known(_) => {
+                            "fw3 (iptables) firewall: running rules cannot be compared".into()
+                        }
+                        other => format!("which firewall the router has: {}", other.reason()),
+                    })
+                }
                 Err(why) => Running::Different(why),
                 Ok(()) if outside.is_empty() => Running::Same,
                 Ok(()) => Running::Unknown(format!(

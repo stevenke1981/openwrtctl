@@ -93,6 +93,11 @@ impl Ruleset {
         }
     }
 
+    /// Whether firewall4 has loaded its table.
+    pub fn has_fw4(&self) -> bool {
+        self.fw4
+    }
+
     fn chain(&self, name: &str) -> &[String] {
         self.chains.get(name).map_or(&[], Vec::as_slice)
     }
