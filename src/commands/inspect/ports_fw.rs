@@ -320,10 +320,27 @@ pub fn reach(
 ) -> Reach {
     let mut limited: Option<String> = None;
     let mut result: Option<Reach> = None;
-    for s in fw.sections.iter().filter(|s| s.kind == "rule") {
+    // firewall4 ruleset.uc: chain `input` holds the rules with `src '*'` and runs before it jumps
+    // to `input_<zone>`, whatever their order in the file.
+    let any_src = |s: &&Section| s.list("src").contains(&"*");
+    let rules = || fw.sections.iter().filter(|s| s.kind == "rule");
+    let ordered = rules()
+        .filter(any_src)
+        .chain(rules().filter(|s| !any_src(s)));
+    for s in ordered {
         let target = s.get("target").unwrap_or("DROP").to_uppercase();
         let terminal = matches!(target.as_str(), "ACCEPT" | "DROP" | "REJECT");
-        match input_rule(s, zone, ipv6, proto, port) {
+        let hit = input_rule(s, zone, ipv6, proto, port);
+        if terminal && !matches!(hit, Hit::Skip) && name_of(s).starts_with("ubus:") {
+            // Added by a service: where it sits among the others is not known.
+            let why = format!(
+                "a rule installed by a service ({}) applies to it",
+                name_of(s)
+            );
+            result = Some(Reach::new(Verdict::Unknown, why));
+            break;
+        }
+        match hit {
             Hit::Skip => {}
             Hit::Unknown(why) if terminal => {
                 result = Some(Reach::new(Verdict::Unknown, why));

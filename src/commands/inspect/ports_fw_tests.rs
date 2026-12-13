@@ -277,3 +277,40 @@ fn a_rule_for_several_zones_applies_to_each() {
     );
     assert_eq!(at(&f, false, "tcp", 443).verdict, Verdict::Open);
 }
+
+#[test]
+fn rules_for_every_zone_run_before_the_zone_rules() {
+    // firewall4 puts `src '*'` rules in chain `input`, ahead of `input_wan`
+    let f = fw(
+        &[
+            (
+                "cfg2",
+                "rule",
+                json!({"name": "wan-no-ssh", "src": "wan", "proto": "tcp", "dest_port": "22", "target": "REJECT"}),
+            ),
+            (
+                "cfg3",
+                "rule",
+                json!({"name": "any-ssh", "src": "*", "proto": "tcp", "dest_port": "22", "target": "ACCEPT"}),
+            ),
+        ],
+        "REJECT",
+    );
+    let r = at(&f, false, "tcp", 22);
+    assert_eq!(r.verdict, Verdict::Open, "{r:?}");
+    assert!(r.reason.contains("any-ssh"));
+}
+
+#[test]
+fn a_rule_a_service_installed_is_never_ignored() {
+    let f = fw(
+        &[(
+            "cfg2",
+            "rule",
+            json!({"name": "ubus:svc rule 0", "src": "wan", "proto": "tcp", "dest_port": "8443", "target": "ACCEPT"}),
+        )],
+        "REJECT",
+    );
+    assert_eq!(at(&f, false, "tcp", 8443).verdict, Verdict::Unknown);
+    assert_eq!(at(&f, false, "tcp", 22).verdict, Verdict::Closed);
+}

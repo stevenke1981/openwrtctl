@@ -4,7 +4,7 @@ use crate::context::Ctx;
 use crate::error::Result;
 use crate::model::clients;
 use crate::model::network::{
-    Firewall, Iface, load_interfaces, public_addresses, wan_interfaces, wan_zones,
+    Firewall, Iface, down_by_design, load_interfaces, public_addresses, wan_interfaces, wan_zones,
 };
 use crate::model::release::Board;
 use crate::model::wireless;
@@ -81,8 +81,14 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
         }
         Ok(_) => {
             for i in &wan {
-                let _ = writeln!(t, "WAN {}", describe_wan(i));
-                exit |= u8::from(!i.up);
+                let note = down_by_design(i, &wan).map(|why| format!(" (not a fault: {why})"));
+                let _ = writeln!(
+                    t,
+                    "WAN {}{}",
+                    describe_wan(i),
+                    note.as_deref().unwrap_or("")
+                );
+                exit |= u8::from(!i.up && note.is_none());
             }
             let public = public_addresses(&wan);
             let _ = writeln!(
@@ -275,5 +281,30 @@ mod tests {
             o.text
         );
         assert_eq!(o.data["board"]["status"], "missing");
+    }
+
+    #[test]
+    fn a_wan6_that_is_down_by_design_does_not_need_attention() {
+        let r = router()
+            .on(
+                "network.interface",
+                "dump",
+                json!({"interface": [
+            {"interface": "wan", "up": true, "proto": "dhcp", "l3_device": "eth1",
+             "ipv4-address": [{"address": "198.51.100.7", "mask": 24}],
+             "route": [{"target": "0.0.0.0", "mask": 0, "nexthop": "198.51.100.1"}]},
+            {"interface": "wan6", "up": false, "proto": "dhcpv6", "l3_device": "eth1"}]}),
+            )
+            .uci(
+                "firewall",
+                &[(
+                    "cfg1",
+                    "zone",
+                    json!({"name": "wan", "network": ["wan", "wan6"]}),
+                )],
+            );
+        let o = run(&r.ctx(), &Args {}).unwrap();
+        assert_eq!(o.exit, 0, "{}", o.text);
+        assert!(o.text.contains("not a fault"), "{}", o.text);
     }
 }

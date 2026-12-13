@@ -1,13 +1,13 @@
 pub mod alert;
 pub mod audit;
 mod checks;
-mod facts;
+pub mod facts;
 mod finding;
 mod fix;
 mod logins;
 mod rules;
-mod running;
-mod zones;
+pub mod running;
+pub mod zones;
 
 #[cfg(test)]
 mod fixtures;

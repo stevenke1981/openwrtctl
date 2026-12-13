@@ -225,6 +225,23 @@ pub fn wan_interfaces<'a>(ifaces: &'a [Iface], zones: &[Zone]) -> Vec<&'a Iface>
         .collect()
 }
 
+/// Why a WAN interface that is down is no fault: it is not meant to start at boot, or it is the
+/// IPv6 side (`wan6`) of a line that works over another WAN interface, as on IPv4-only lines.
+pub fn down_by_design(i: &Iface, wan: &[&Iface]) -> Option<&'static str> {
+    if i.up || i.pending {
+        return None;
+    }
+    if !i.autostart {
+        return Some("it is not started at boot (auto is off)");
+    }
+    let ipv6_only = matches!(i.proto.as_str(), "dhcpv6" | "6in4" | "6to4" | "6rd");
+    let carried = wan
+        .iter()
+        .any(|o| o.name != i.name && o.up && o.has_default_route());
+    (ipv6_only && carried)
+        .then_some("the line has no IPv6 and the other WAN interface carries traffic")
+}
+
 /// Addresses the router holds on `wan` that hosts on the internet could reach directly.
 pub fn public_addresses(wan: &[&Iface]) -> Vec<IpAddr> {
     wan.iter()
