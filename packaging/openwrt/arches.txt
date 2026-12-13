@@ -1,0 +1,52 @@
+# Rust target -> OpenWrt package architectures (OpenWrt 24.10 and 25.12).
+#
+# Format: RUST_TARGET OPENWRT_ARCH [OPENWRT_ARCH...]. Lines starting with # are comments.
+# build-packages.sh accepts only the OpenWrt architectures listed here.
+#
+# Every build is a static musl binary. It does not load the router's libc, so the router's
+# float ABI (soft or hard) does not matter; only the instruction set must be one the CPU can run.
+# An OpenWrt architecture is listed only under a binary that every CPU of that architecture runs.
+#
+# Architecture names: directory listings of
+#   https://downloads.openwrt.org/releases/24.10.8/packages/
+#   https://downloads.openwrt.org/releases/25.12.6/packages/
+# Both have the same names, except mips_4kec (24.10 only) and riscv64 (see the end).
+# CPU flags: include/target.mk of openwrt-24.10 and openwrt-25.12.
+# Rust targets: compiler/rustc_target/src/spec/targets/ in rust-lang/rust.
+
+# x86-64 baseline.
+x86_64-unknown-linux-musl x86_64
+
+# Rust i586 = cpu "pentium" (no MMX, no SSE). OpenWrt builds pentium-mmx
+# (for example x86/geode) and pentium4 (x86/generic); both run plain Pentium code.
+i586-unknown-linux-musl i386_pentium-mmx i386_pentium4
+
+# Rust aarch64 = ARMv8.0-A (+outline-atomics, LSE only if the CPU has it).
+# Every aarch64_* architecture is ARMv8.0-A or later.
+aarch64-unknown-linux-musl aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex-a76 aarch64_generic
+
+# Rust armv7 hf = ARMv7-A, Thumb-2, VFPv3-D16, no NEON. Every listed CPU has at least VFPv3-D16
+# (vfpv4 and neon both include it).
+armv7-unknown-linux-musleabihf arm_cortex-a5_vfpv4 arm_cortex-a7_neon-vfpv4 arm_cortex-a7_vfpv4 arm_cortex-a8_vfpv3 arm_cortex-a9_neon arm_cortex-a9_vfpv3-d16 arm_cortex-a15_neon-vfpv4
+
+# Rust armv7 (soft float) = ARMv7-A without any FPU instruction. For the ARMv7 architectures whose
+# name promises no FPU (for example bcm53xx: Cortex-A9 without FPU).
+armv7-unknown-linux-musleabi arm_cortex-a7 arm_cortex-a9
+
+# Rust armv5te = ARMv5TE, soft float; atomics through the kernel's user helpers
+# (CONFIG_KUSER_HELPERS=y in OpenWrt's generic kernel config). ARM926EJ-S and XScale are ARMv5TE;
+# ARM1176JZF-S (ARMv6, e.g. Raspberry Pi 1/Zero) runs ARMv5TE code too.
+armv5te-unknown-linux-musleabi arm_arm926ej-s arm_xscale arm_arm1176jzf-s_vfp
+
+# Rust mips/mipsel (tier 3, needs -Z build-std) = cpu mips32r2, +soft-float.
+# OpenWrt: 24kc, 74kc and 4kec are built with -mips32r2; 24kc_24kf only adds an FPU.
+# mips_4kec is realtek/rtl838x in 24.10, which 25.12 builds as 24kc.
+# Not mips_mips32 / mipsel_mips32: plain MIPS32 (release 1) cannot run mips32r2 instructions.
+mips-unknown-linux-musl mips_24kc mips_4kec
+mipsel-unknown-linux-musl mipsel_24kc mipsel_24kc_24kf mipsel_74kc
+
+# Not built (no matching Rust musl target with std, or not worth a build today):
+#   arm_fa526 (ARMv4), armeb_xscale (big-endian ARM), mips_mips32, mipsel_mips32 (MIPS32r1),
+#   mips64_*, mips64el_*, powerpc*, loongarch64_generic,
+#   riscv64_riscv64 (24.10) / riscv64_generic (25.12): both rv64gc, so
+#   riscv64gc-unknown-linux-musl would fit; left out until somebody needs it.
