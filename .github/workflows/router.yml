@@ -58,14 +58,16 @@ jobs:
           ALL: true # TEMP: all targets on the pull request
         run: |
           # qemu: the qemu-user program that runs the binary for the smoke test.
+          # nofpu: for the soft-float targets, a qemu CPU without an FPU; any floating point
+          # instruction then stops the program.
           # nightly: tier 3, std is built from source.
           build='[
-            {"target":"x86_64-unknown-linux-musl","qemu":"x86_64","nightly":false},
-            {"target":"aarch64-unknown-linux-musl","qemu":"aarch64","nightly":false},
-            {"target":"armv7-unknown-linux-musleabihf","qemu":"arm","nightly":false},
-            {"target":"armv7-unknown-linux-musleabi","qemu":"arm","nightly":false},
-            {"target":"mips-unknown-linux-musl","qemu":"mips","nightly":true},
-            {"target":"mipsel-unknown-linux-musl","qemu":"mipsel","nightly":true}
+            {"target":"x86_64-unknown-linux-musl","qemu":"x86_64","nofpu":"","nightly":false},
+            {"target":"aarch64-unknown-linux-musl","qemu":"aarch64","nofpu":"","nightly":false},
+            {"target":"armv7-unknown-linux-musleabihf","qemu":"arm","nofpu":"","nightly":false},
+            {"target":"armv7-unknown-linux-musleabi","qemu":"arm","nofpu":"cortex-a9,vfp=off,neon=off","nightly":false},
+            {"target":"mips-unknown-linux-musl","qemu":"mips","nofpu":"24Kc","nightly":true},
+            {"target":"mipsel-unknown-linux-musl","qemu":"mipsel","nofpu":"24Kc","nightly":true}
           ]'
           # Images from https://hub.docker.com/r/openwrt/rootfs (built by github.com/openwrt/docker).
           # 24.10 has opkg, 25.12 has apk. platform is what the image's manifest names.
@@ -100,12 +102,15 @@ jobs:
           IS_NIGHTLY: ${{ matrix.nightly }}
         run: |
           if [ "$IS_NIGHTLY" = true ]; then
-            rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src --no-self-update
+            rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src,llvm-tools --no-self-update
             # Overrides the stable channel of rust-toolchain.toml for this job.
             echo "RUSTUP_TOOLCHAIN=$NIGHTLY" >> "$GITHUB_ENV"
             echo "BUILD_STD=-Zbuild-std=std,panic_abort" >> "$GITHUB_ENV"
+            # Static, which the tier 2 musl targets are by default. The sysroot has no musl
+            # crt objects for these targets (no prebuilt std), so zig's are used.
+            echo "TARGET_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=no" >> "$GITHUB_ENV"
           else
-            rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
+            rustup toolchain install stable --profile minimal --target "$TARGET" --component llvm-tools --no-self-update
           fi
       - name: Install zig, cargo-zigbuild and qemu
         run: |
@@ -124,15 +129,15 @@ jobs:
           rustc --version
           cargo-zigbuild --version
           python3 -m ziglang version
-          # The tier 3 musl targets link dynamically by default; the router needs a static binary.
-          # For the tier 2 musl targets +crt-static is already the default.
-          var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$TARGET")_RUSTFLAGS"
-          export "$var=-C target-feature=+crt-static"
+          if [ -n "${TARGET_RUSTFLAGS:-}" ]; then
+            export "CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$TARGET")_RUSTFLAGS=$TARGET_RUSTFLAGS"
+          fi
           cargo zigbuild --locked --profile router --no-default-features --features ring \
             --target "$TARGET" ${BUILD_STD:+"$BUILD_STD"}
       - name: Check the binary
         env:
           QEMU: qemu-${{ matrix.qemu }}
+          NOFPU: ${{ matrix.nofpu }}
         run: |
           bin="target/$TARGET/router/openwrtctl"
           file "$bin"
@@ -155,6 +160,18 @@ jobs:
           esac
           file "$(command -v "$QEMU")"
           "$QEMU" "$bin" --version
+          if [ -n "$NOFPU" ]; then
+            # Floating point instructions in the code, and a run on a CPU without an FPU.
+            objdump="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
+            "$objdump" -d --no-show-raw-insn "$bin" > "$RUNNER_TEMP/disasm.txt"
+            case "$TARGET" in
+              mips*) fp='^(l|s)[wd]c1$|^m[ft]h?c1$|^[ct]fc1$|^ctc1$|^[a-z.]+\.[sd]$' ;;
+              arm*) fp='^v[a-z]' ;;
+            esac
+            awk -F'\t' 'NF >= 2 {print $2}' "$RUNNER_TEMP/disasm.txt" | grep -E "$fp" | sort | uniq -c | sort -rn | head -20 || true
+            echo "floating point instructions: $(awk -F'\t' 'NF >= 2 {print $2}' "$RUNNER_TEMP/disasm.txt" | grep -cE "$fp" || true)"
+            "$QEMU" -cpu "$NOFPU" "$bin" --version
+          fi
           size=$(stat -c %s "$bin")
           echo "$TARGET: $size bytes"
           echo "| \`$TARGET\` | $size | $(( (size + 1023) / 1024 )) KiB |" > "$RUNNER_TEMP/size.md"
