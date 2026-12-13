@@ -6,6 +6,7 @@ pub mod upgrade;
 
 mod archive;
 mod local;
+mod pending;
 mod transfer;
 mod wait;
 

@@ -351,8 +351,63 @@ fn failures_after_the_start_are_reported() {
         assert_eq!(e.exit_code(), exit, "{e}");
         assert!(e.to_string().contains(why), "{e}");
         assert!(e.to_string().contains("The backup is"), "{e}");
-        assert!(!removes_image(&r), "it may still be read");
+        // A refused image is read by nobody; otherwise it may still be.
+        assert_eq!(removes_image(&r), flash == Flash::Refuses, "{e}");
     }
+}
+
+#[test]
+fn a_connection_that_never_reached_the_router_installed_nothing() {
+    let r = World {
+        flash: Flash::NotSent,
+        ..Default::default()
+    }
+    .run();
+    let e = r.result.as_ref().unwrap_err();
+    assert_eq!(e.exit_code(), 6, "{e}");
+    assert!(e.to_string().contains("nothing was installed"), "{e}");
+    assert!(e.to_string().contains("The backup is"), "{e}");
+    assert!(removes_image(&r));
+    // It did not wait for a restart.
+    let after = r.router.sent().into_iter().skip_while(
+        |s| !matches!(s, Sent::Exec(e) if e.argv[0] == "sysupgrade" && e.argv.len() == 2),
+    );
+    assert!(
+        !after
+            .into_iter()
+            .any(|s| matches!(s, Sent::Call(c) if c.method == "info"))
+    );
+}
+
+#[test]
+fn unconfirmed_settings_are_never_flashed() {
+    // Found before anything is written, also in a trial run.
+    for dry_run in [false, true] {
+        let mut w = World {
+            unfinished_change: Some(1),
+            ..Default::default()
+        };
+        w.args.dry_run = dry_run;
+        w.run().refused("settings change is not finished");
+    }
+    // A change that starts after the backup is found right before the flash.
+    let r = World {
+        unfinished_change: Some(2),
+        ..Default::default()
+    }
+    .run();
+    let e = r.error();
+    assert!(
+        e.contains("nothing was installed") && e.contains("uci show"),
+        "{e}"
+    );
+    assert_eq!(r.steps(), ["backup", "upload", "test"]);
+    assert!(
+        r.router
+            .sent()
+            .iter()
+            .any(|s| matches!(s, Sent::Exec(e) if e.argv[0] == "rm"))
+    );
 }
 
 #[test]

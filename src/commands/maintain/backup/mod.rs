@@ -2,14 +2,13 @@ mod restore;
 
 use super::archive::Archive;
 use super::transfer::TempDir;
-use super::{Env, local, size};
+use super::{Env, local, pending, size};
 use crate::context::Ctx;
 use crate::error::{Error, Result};
 use crate::firmware::sha256;
 use crate::model::release::Board;
 use crate::outcome::{Outcome, safe, table};
 use crate::packages::{self, Changes};
-use crate::router::Exec;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -42,6 +41,9 @@ pub enum Command {
         /// Do not wait until the router is back
         #[arg(long)]
         no_wait: bool,
+        /// Also a backup of another model or with another compat_version
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -57,7 +59,17 @@ fn run_with(ctx: &Ctx, args: &Args, env: &Env) -> Result<Outcome> {
             file,
             dry_run,
             no_wait,
-        } => restore::run(ctx, env, file, *dry_run, *no_wait),
+            force,
+        } => restore::run(
+            ctx,
+            env,
+            file,
+            restore::Options {
+                dry_run: *dry_run,
+                no_wait: *no_wait,
+                force: *force,
+            },
+        ),
     }
 }
 
@@ -135,12 +147,15 @@ pub fn save(
 }
 
 /// The archive that `sysupgrade -b` makes. It goes through a file because the answer to one
-/// program is limited in size; every supported release has this option.
+/// program is limited in size; every supported release has this option. Settings that wait for
+/// their confirmation must not end up in it, and none can start while it is made.
 fn take(ctx: &Ctx) -> Result<Vec<u8>> {
     let tmp = TempDir::create(ctx.router.as_ref())?;
     let path = tmp.file("backup.tar.gz");
-    let exec = Exec::write(["sysupgrade", "-b", &path]).timeout(180);
-    ctx.router.exec(&exec)?.ok("sysupgrade -b")?;
+    let exec = pending::locked(&["sysupgrade", "-b", &path]).timeout(180);
+    let out = ctx.router.exec(&exec)?;
+    pending::refusal(&out)?;
+    out.ok("sysupgrade -b")?;
     tmp.download("backup.tar.gz")
 }
 
@@ -228,15 +243,15 @@ fn show(file: &Path) -> Result<Outcome> {
 
 #[cfg(test)]
 pub mod testing {
-    use super::super::{archive, transfer::fake};
+    use super::super::{archive, pending, transfer::fake};
     use crate::router::ExecOutput;
     use crate::testing::FakeRouter;
 
     /// A router that makes `data` as its backup.
     pub fn with_backup(r: FakeRouter, data: Vec<u8>, damage: bool) -> FakeRouter {
         let (r, files) = fake::tmp(r, damage);
-        r.handle_exec(move |e| {
-            let [program, option, path] = &e.argv[..] else {
+        pending::fake::settled(r).handle_exec(move |e| {
+            let [program, option, path] = pending::fake::program(&e.argv) else {
                 return None;
             };
             (program == "sysupgrade" && option == "-b").then(|| {
@@ -284,6 +299,23 @@ mod tests {
         assert_eq!(r.writes().len(), before, "refused before asking the router");
         create(&r.ctx(), Some(&f), true).unwrap();
         assert_eq!(show(&f).unwrap().exit, 0);
+    }
+
+    #[test]
+    fn unconfirmed_settings_are_not_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("b.tar.gz");
+        let r = board(pending::fake::waiting(testing::router()));
+        let e = create(&r.ctx(), Some(&f), false).unwrap_err().to_string();
+        assert!(e.contains("not finished") && e.contains("uci show"), "{e}");
+        assert!(!f.exists());
+        for sent in r.sent() {
+            if let crate::testing::Sent::Exec(e) = sent
+                && e.argv.iter().any(|a| a == "sysupgrade")
+            {
+                assert_eq!(e.argv[..2], ["sh", "-c"], "only after the check");
+            }
+        }
     }
 
     #[test]
