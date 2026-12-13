@@ -215,6 +215,8 @@ jobs:
         with:
           pattern: router-bin-*
           path: bins
+      - name: Test build-packages.sh
+        run: packaging/openwrt/tests/test-build-packages.sh
       # apk-tools v3 for the .apk packages, built from source (it also installs fakeroot).
       - name: Get apk-tools
         run: |
@@ -258,11 +260,11 @@ jobs:
             args=()
             for arch in $arches; do args+=(--arch "$arch"); done
             echo "::group::$target: $arches"
-            packaging/openwrt/build-packages.sh --binary "$bin" --version "$version" --release 1 \
+            packaging/openwrt/build-packages.sh --binary "$bin" --target "$target" --version "$version" --release 1 \
               "${args[@]}" --format both --out dist
             for arch in $arches; do
               if grep -qxF "$arch" <<<"$test_arches"; then
-                packaging/openwrt/build-packages.sh --binary "$bin" --version "$version" --release 2 \
+                packaging/openwrt/build-packages.sh --binary "$bin" --target "$target" --version "$version" --release 2 \
                   --arch "$arch" --format both --out test-packages
               fi
             done
