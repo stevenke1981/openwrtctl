@@ -1,0 +1,166 @@
+name: router
+
+# The static musl build that runs on the router, its OpenWrt packages (.ipk for opkg, .apk for
+# apk-tools v3), and a test install of the packages in OpenWrt root file system containers.
+# A pull request builds x86_64 and mipsel only; release.yml calls this workflow with all-targets
+# on a tag, and a person can start it by hand.
+on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "src/**"
+      - ".github/workflows/router.yml"
+  workflow_call:
+    inputs:
+      all-targets:
+        description: Build every router CPU, not only x86_64 and mipsel
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      all-targets:
+        description: Build every router CPU, not only x86_64 and mipsel
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # github.workflow is the caller's name when release.yml calls this one.
+  group: router-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The MIPS targets are tier 3: no prebuilt std, so they build it with a nightly toolchain.
+  # The date is pinned so that a build can be repeated.
+  NIGHTLY: nightly-2026-12-10
+  # zig links and compiles the C parts (ring) for every target; pinned with the wheel hashes.
+  ZIGLANG_WHEEL: ziglang==0.17.1 --hash=sha256:ea6cc5d87b033cf0aedfbc8f9549a908cae6c50ac31f1698188fa48a74524b54
+  ZIGBUILD_WHEEL: cargo-zigbuild==0.25.0 --hash=sha256:5237d7b8fe9c378762ad2d5bbcbaae02d51208f83fdd97f6373a32d0b69d22c6
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      install: ${{ steps.plan.outputs.install }}
+    steps:
+      - id: plan
+        env:
+          # A pull_request event has no inputs.
+          ALL: ${{ inputs.all-targets == true }}
+        run: |
+          # qemu: the qemu-user program that runs the binary for the smoke test.
+          # nightly: tier 3, std is built from source.
+          build='[
+            {"target":"x86_64-unknown-linux-musl","qemu":"x86_64","nightly":false},
+            {"target":"aarch64-unknown-linux-musl","qemu":"aarch64","nightly":false},
+            {"target":"armv7-unknown-linux-musleabihf","qemu":"arm","nightly":false},
+            {"target":"armv7-unknown-linux-musleabi","qemu":"arm","nightly":false},
+            {"target":"mips-unknown-linux-musl","qemu":"mips","nightly":true},
+            {"target":"mipsel-unknown-linux-musl","qemu":"mipsel","nightly":true}
+          ]'
+          # Images from https://hub.docker.com/r/openwrt/rootfs (built by github.com/openwrt/docker).
+          # 24.10 has opkg, 25.12 has apk. platform is what the image's manifest names.
+          install='[
+            {"image":"openwrt/rootfs:x86-64-24.10.8","format":"ipk","target":"x86_64-unknown-linux-musl","platform":"linux/amd64"},
+            {"image":"openwrt/rootfs:x86-64-25.12.6","format":"apk","target":"x86_64-unknown-linux-musl","platform":"linux/amd64"},
+            {"image":"openwrt/rootfs:armsr-armv8-24.10.8","format":"ipk","target":"aarch64-unknown-linux-musl","platform":"linux/aarch64_generic"},
+            {"image":"openwrt/rootfs:armsr-armv8-25.12.6","format":"apk","target":"aarch64-unknown-linux-musl","platform":"linux/aarch64_generic"}
+          ]'
+          if [ "$ALL" != true ]; then
+            build=$(jq -c '[.[] | select(.target == "x86_64-unknown-linux-musl" or .target == "mipsel-unknown-linux-musl")]' <<<"$build")
+            install=$(jq -c '[.[] | select(.target == "x86_64-unknown-linux-musl")]' <<<"$install")
+          fi
+          echo "build=$(jq -c '{include: .}' <<<"$build")" >> "$GITHUB_OUTPUT"
+          echo "install=$(jq -c '{include: .}' <<<"$install")" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.build) }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        env:
+          IS_NIGHTLY: ${{ matrix.nightly }}
+        run: |
+          if [ "$IS_NIGHTLY" = true ]; then
+            rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src --no-self-update
+            # Overrides the stable channel of rust-toolchain.toml for this job.
+            echo "RUSTUP_TOOLCHAIN=$NIGHTLY" >> "$GITHUB_ENV"
+            echo "BUILD_STD=-Zbuild-std=std,panic_abort" >> "$GITHUB_ENV"
+          else
+            rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
+          fi
+      - name: Install zig, cargo-zigbuild and qemu
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          printf '%s\n' "$ZIGLANG_WHEEL" "$ZIGBUILD_WHEEL" > "$RUNNER_TEMP/zig-requirements.txt"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --require-hashes --only-binary :all: -r "$RUNNER_TEMP/zig-requirements.txt"
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user-static
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: router-${{ matrix.target }}
+      - name: Build
+        run: |
+          rustc --version
+          cargo-zigbuild --version
+          python3 -m ziglang version
+          # The tier 3 musl targets link dynamically by default; the router needs a static binary.
+          # For the tier 2 musl targets +crt-static is already the default.
+          var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$TARGET")_RUSTFLAGS"
+          export "$var=-C target-feature=+crt-static"
+          cargo zigbuild --locked --profile router --no-default-features --features ring \
+            --target "$TARGET" ${BUILD_STD:+"$BUILD_STD"}
+      - name: Check the binary
+        env:
+          QEMU: qemu-${{ matrix.qemu }}-static
+        run: |
+          bin="target/$TARGET/router/openwrtctl"
+          file "$bin"
+          readelf -h "$bin" | grep -E 'Class|Data|Machine|Flags'
+          # Static: no program interpreter (dynamic loader) and no shared libraries.
+          if readelf -l "$bin" | grep -q INTERP; then echo "::error::$TARGET: not static"; exit 1; fi
+          if readelf -d "$bin" | grep -q NEEDED; then echo "::error::$TARGET: needs shared libraries"; exit 1; fi
+          case "$TARGET" in
+            mips*)
+              # OpenWrt's MIPS userland is soft-float; most MIPS router CPUs have no FPU.
+              readelf -A "$bin" | tee "$RUNNER_TEMP/attrs.txt"
+              grep -q 'FP ABI: *Soft float' "$RUNNER_TEMP/attrs.txt" || { echo "::error::$TARGET: not soft-float"; exit 1; }
+              ;;
+            armv7*musleabi)
+              readelf -A "$bin" | tee "$RUNNER_TEMP/attrs.txt"
+              if grep -q 'Tag_ABI_VFP_args: VFP registers' "$RUNNER_TEMP/attrs.txt"; then
+                echo "::error::$TARGET: hard-float calling convention"; exit 1
+              fi
+              ;;
+          esac
+          "$QEMU" "$bin" --version
+          size=$(stat -c %s "$bin")
+          echo "$TARGET: $size bytes"
+          echo "| \`$TARGET\` | $size | $(( (size + 1023) / 1024 )) KiB |" > "$RUNNER_TEMP/size.md"
+          { echo "| target | bytes | size |"; echo "|---|---:|---:|"; cat "$RUNNER_TEMP/size.md"; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p out
+          cp "$bin" out/openwrtctl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: router-bin-${{ matrix.target }}
+          path: out/openwrtctl
+          if-no-files-found: error
