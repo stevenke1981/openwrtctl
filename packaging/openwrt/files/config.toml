@@ -1,0 +1,10 @@
+# openwrtctl on the router itself, installed by the openwrtctl package.
+#
+# openwrtctl reads this file when there is no --config, no OPENWRTCTL_CONFIG and no
+# ~/.config/openwrtctl/config.toml. Every key is optional; an unknown key is an error.
+# `openwrtctl config init` writes a file with every key and its default value.
+# The package keeps your changes on upgrades and in sysupgrade backups.
+
+[router]
+# "local": run commands with this router's own shell. No SSH, no password.
+transport = "local"
