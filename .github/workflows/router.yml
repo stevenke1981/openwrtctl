@@ -316,7 +316,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
         run: |
           docker run --rm --platform "$PLATFORM" "$IMAGE" sh -c \
-            'if command -v apk >/dev/null; then apk list --installed; else opkg list-installed; fi' |
+            'if command -v apk >/dev/null; then apk list --installed; else mkdir -p /var/lock; opkg list-installed; fi' |
             grep -E '^(ucode|ucode-mod-fs|ucode-mod-ubus|ca-bundle|ubus)[ -]' || true
       - name: Install, upgrade and remove
         env:
