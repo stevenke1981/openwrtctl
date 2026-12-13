@@ -55,7 +55,7 @@ jobs:
       - id: plan
         env:
           # A pull_request event has no inputs.
-          ALL: ${{ inputs.all-targets == true }}
+          ALL: true # TEMP: all targets on the pull request
         run: |
           # qemu: the qemu-user program that runs the binary for the smoke test.
           # nightly: tier 3, std is built from source.
