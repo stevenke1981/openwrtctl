@@ -217,6 +217,10 @@ jobs:
       # apk-tools v3 for the .apk packages, built from source (it also installs fakeroot).
       - name: Get apk-tools
         run: |
+          # gitlab.alpinelinux.org answers GitHub's runners with HTTP 418; take the same tag from
+          # Alpine's GitHub mirror (get-apk-tools.sh checks the commit).
+          git config --global url."https://github.com/alpinelinux/apk-tools.git".insteadOf \
+            "https://gitlab.alpinelinux.org/alpine/apk-tools.git"
           apk=$(packaging/openwrt/get-apk-tools.sh "$RUNNER_TEMP/apk-tools")
           echo "APK=$apk" >> "$GITHUB_ENV"
       - name: Build the packages
