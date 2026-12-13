@@ -3,6 +3,9 @@
 use super::ports_fw::{Reach, Verdict, custom_parts, reach};
 use super::ports_sock::{Socket, listening};
 use super::util::{unreadable, why};
+use crate::commands::secure::facts::{Facts, Part};
+use crate::commands::secure::running::Ruleset;
+use crate::commands::secure::zones::Zones;
 use crate::context::Ctx;
 use crate::error::Result;
 use crate::model::network::{
@@ -48,8 +51,6 @@ struct Env<'a> {
     own: Vec<IpAddr>,
     /// Things outside the analysed configuration that can change an answer.
     custom: Vec<String>,
-    /// `fw4` is not loaded, so the configured rules are not what is enforced.
-    inactive: bool,
 }
 
 fn exposure(
@@ -64,10 +65,6 @@ fn exposure(
             None,
             vec![],
         );
-    }
-    if env.inactive {
-        let r = "the fw4 firewall table is not loaded, so the configured rules are not enforced";
-        return (Verdict::Unknown, r.into(), None, None, vec![]);
     }
     if env.wan.is_empty() {
         let r = "no WAN zone could be identified";
@@ -198,17 +195,87 @@ fn nft_snippets(router: &dyn Router) -> std::result::Result<Vec<String>, String>
     }
 }
 
-/// `Some(false)` when nft works and has no `fw4` table; `None` when it cannot be asked.
-fn fw4_loaded(router: &dyn Router) -> Option<bool> {
-    let o = router.exec(&Exec::read(["nft", "list", "tables"])).ok()?;
-    (o.exit == 0).then(|| o.text().contains("fw4"))
+/// Base chains of tables other than `inet fw4` that see traffic for the router (or change where it
+/// goes): Docker, iptables-nft, banIP and the like.
+pub fn foreign_hooks(ruleset: &str) -> Vec<String> {
+    let mut found = vec![];
+    let mut table = String::new();
+    for line in ruleset.lines().map(str::trim) {
+        if let Some(t) = line
+            .strip_prefix("table ")
+            .and_then(|t| t.strip_suffix(" {"))
+        {
+            table = t.to_string();
+        } else if table != "inet fw4"
+            && !table.is_empty()
+            && line.starts_with("type ")
+            && let Some(hook) = line
+                .split_once(" hook ")
+                .and_then(|(_, r)| r.split_whitespace().next())
+            && matches!(hook, "input" | "prerouting" | "ingress")
+        {
+            found.push(format!("nftables table {table} (hook {hook})"));
+        }
+    }
+    found
+}
+
+/// Why the saved settings may not be what the router does, or `None` when they are.
+fn doubt(facts: &Facts) -> Option<String> {
+    match &facts.staged {
+        Part::Known(staged) => {
+            if let Some(c) = ["firewall", "network"]
+                .iter()
+                .find(|c| staged.contains(**c))
+            {
+                return Some(format!("{c} has changes that are not saved yet"));
+            }
+        }
+        other => {
+            return Some(format!(
+                "unsaved changes cannot be ruled out: {}",
+                other.reason()
+            ));
+        }
+    }
+    if let Part::Unreadable(why) = &facts.service_rules {
+        return Some(format!("rules that services add cannot be read: {why}"));
+    }
+    let zones = match Zones::new(facts) {
+        Ok(z) => z,
+        Err(why) => {
+            return Some(format!(
+                "the settings cannot be compared with the running rules: {why}"
+            ));
+        }
+    };
+    match &facts.ruleset {
+        Part::Known(text) => Ruleset::parse(text)
+            .verify(&zones, facts)
+            .err()
+            .map(|why| format!("the firewall runs with other rules: {why}")),
+        other => Some(format!(
+            "the running rules cannot be read: {}",
+            other.reason()
+        )),
+    }
 }
 
 pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
     let r = &*ctx.router;
     let (sockets, listing_notes) = listening(r)?;
     let ifaces = load_interfaces(r);
-    let fw = Firewall::load(r);
+    let facts = Facts::load(r)?;
+    let mut fw = Firewall::load(r);
+    if let (Ok(f), Part::Known(installed)) = (&mut fw, &facts.service_rules) {
+        // Rules that services and interfaces add by themselves.
+        f.sections.extend(
+            installed
+                .iter()
+                .filter(|s| matches!(s.kind.as_str(), "rule" | "redirect"))
+                .cloned(),
+        );
+    }
 
     let caveats = listing_notes;
     let mut custom = vec![];
@@ -216,13 +283,19 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
         Ok(files) => custom.extend(files.into_iter().map(|f| format!("nftables file {f}"))),
         Err(e) => custom.push(format!("nftables snippets that could not be checked ({e})")),
     }
-    let loaded = fw4_loaded(r);
-    let inactive = loaded == Some(false);
-    if loaded.is_none() {
-        // no nft: an older firewall, or a router that cannot be asked. Either way the
-        // configuration is not proof of what is enforced.
-        custom.push("the loaded firewall could not be checked (nft is not available)".into());
+    match r.exec(&Exec::read(["nft", "list", "ruleset"])) {
+        Ok(o) if o.exit == 0 => custom.extend(foreign_hooks(&o.text())),
+        _ => custom.push("other nftables tables could not be checked".into()),
     }
+    if let Part::Known(text) = &facts.ruleset {
+        custom.extend(
+            Ruleset::parse(text)
+                .custom()
+                .into_iter()
+                .map(|c| format!("custom rules in chain {c}")),
+        );
+    }
+    let doubt = doubt(&facts);
 
     let empty_fw = Firewall::default();
     let ifaces_list: &[Iface] = ifaces.as_deref().unwrap_or_default();
@@ -235,10 +308,10 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
         wan,
         own,
         custom: custom.clone(),
-        inactive,
     };
 
     let unknown_why = match (&ifaces, &fw) {
+        _ if doubt.is_some() => doubt,
         (_, Err(e)) if e.is_missing() => Some("there is no firewall configuration on this router, so nothing is known to filter traffic".to_string()),
         (_, Err(e)) => Some(format!("the firewall configuration {}", why(e))),
         (Err(e), _) => Some(format!("the interfaces {}", why(e))),
@@ -423,185 +496,5 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::error::Error;
-    use crate::testing::FakeRouter;
-    use serde_json::{Value, json};
-
-    const NETSTAT: &str = "Active Internet connections (only servers)\n\
-Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n\
-tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      1234/dropbear\n\
-tcp        0      0 :::80                   :::*                    LISTEN      1500/uhttpd\n\
-tcp        0      0 127.0.0.1:9000          0.0.0.0:*               LISTEN      55/ubusd\n\
-tcp        0      0 192.0.2.1:53            0.0.0.0:*               LISTEN      60/dnsmasq\n\
-udp        0      0 0.0.0.0:68              0.0.0.0:*                           1100/udhcpc\n";
-
-    fn router(fw: &[(&str, &str, Value)]) -> FakeRouter {
-        let mut all = vec![
-            ("cfg0", "defaults", json!({"input": "REJECT"})),
-            (
-                "cfg1",
-                "zone",
-                json!({"name": "lan", "network": ["lan"], "input": "ACCEPT"}),
-            ),
-            (
-                "cfg2",
-                "zone",
-                json!({"name": "wan", "network": ["wan"], "input": "REJECT"}),
-            ),
-        ];
-        all.extend(fw.iter().map(|(n, k, v)| (*n, *k, v.clone())));
-        FakeRouter::new()
-            .prints(&["netstat"], NETSTAT)
-            .prints(&["find"], "")
-            .prints(&["nft"], "table inet fw4\n")
-            .uci("firewall", &all)
-            .on("network.interface", "dump", json!({"interface": [
-                {"interface": "lan", "up": true, "l3_device": "br-lan", "ipv4-address": [{"address": "192.0.2.1", "mask": 24}]},
-                {"interface": "wan", "up": true, "l3_device": "eth1", "ipv4-address": [{"address": "198.51.100.7", "mask": 24}],
-                 "route": [{"target": "0.0.0.0", "mask": 0, "nexthop": "198.51.100.1"}]}]}))
-    }
-
-    fn find<'a>(o: &'a Outcome, proto: &str, port: u64) -> &'a Value {
-        o.data["sockets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["proto"] == proto && s["port"] == port)
-            .unwrap()
-    }
-
-    #[test]
-    fn default_firewall_closes_everything_except_what_a_rule_opens() {
-        let r = router(&[(
-            "cfg3",
-            "rule",
-            json!({"name": "Allow-SSH", "src": "wan", "proto": "tcp", "dest_port": "22", "target": "ACCEPT"}),
-        )]);
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(find(&o, "tcp", 22)["scope"], "internet");
-        assert_eq!(find(&o, "tcp", 22)["program"], "dropbear");
-        assert_eq!(find(&o, "tcp", 80)["scope"], "lan");
-        assert_eq!(find(&o, "tcp", 9000)["scope"], "router_only");
-        assert_eq!(find(&o, "tcp", 53)["internet"], "closed");
-        assert_eq!(find(&o, "tcp", 53)["bind"], "address");
-        assert_eq!(o.exit, 1);
-        assert_eq!(
-            o.data["sockets"][0]["port"], 22,
-            "the exposed one is listed first"
-        );
-        assert!(o.text.contains("INTERNET"), "{}", o.text);
-        assert!(r.writes().is_empty());
-    }
-
-    #[test]
-    fn nothing_exposed_means_exit_zero_and_ipv6_is_checked_too() {
-        let r = router(&[]);
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(o.exit, 0, "{}", o.text);
-        assert_eq!(find(&o, "tcp", 80)["ipv6"]["verdict"], "closed");
-        let r = router(&[(
-            "cfg3",
-            "rule",
-            json!({"name": "v6web", "src": "wan", "proto": "tcp", "dest_port": "80", "family": "ipv6", "target": "ACCEPT"}),
-        )]);
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(
-            find(&o, "tcp", 80)["scope"],
-            "internet",
-            "the wildcard IPv6 socket is reachable over IPv6"
-        );
-        assert_eq!(find(&o, "tcp", 80)["ipv4"]["verdict"], "closed");
-    }
-
-    #[test]
-    fn an_accepted_port_is_listed_but_does_not_need_attention() {
-        let r = router(&[(
-            "cfg3",
-            "rule",
-            json!({"src": "wan", "proto": "tcp", "dest_port": "22", "target": "ACCEPT"}),
-        )]);
-        let mut ctx = r.ctx();
-        ctx.config.security.accepted = vec!["tcp/22".into()];
-        let o = run(&ctx, &Args {}).unwrap();
-        assert_eq!(o.exit, 0);
-        assert_eq!(find(&o, "tcp", 22)["accepted"], true);
-        assert!(o.text.contains("[accepted]"));
-    }
-
-    #[test]
-    fn what_cannot_be_read_is_unknown_never_closed() {
-        let broken = FakeRouter::new()
-            .prints(&["netstat"], NETSTAT)
-            .prints(&["find"], "")
-            .prints(&["nft"], "table inet fw4\n");
-        let o = run(&broken.ctx(), &Args {}).unwrap();
-        assert_eq!(find(&o, "tcp", 22)["internet"], "unknown");
-        assert_eq!(find(&o, "tcp", 9000)["scope"], "router_only");
-        assert_eq!(o.exit, 1);
-        // custom nft files, or no way to look for them, turn closed into unknown
-        let r = router(&[]).prints(&["find"], "/usr/share/nftables.d/ruleset-post/x.nft\n");
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(find(&o, "tcp", 22)["internet"], "unknown");
-        assert!(
-            find(&o, "tcp", 22)["internet_reason"]
-                .as_str()
-                .unwrap()
-                .contains("x.nft")
-        );
-        let r = router(&[])
-            .handle_exec(|e| (e.argv[0] == "find").then(|| Err(Error::failed("no exec"))));
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(find(&o, "tcp", 22)["internet"], "unknown");
-        // rules that are not loaded are not protection
-        let r = router(&[]).prints(&["nft"], "");
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(find(&o, "tcp", 22)["internet"], "unknown");
-        assert!(
-            find(&o, "tcp", 22)["internet_reason"]
-                .as_str()
-                .unwrap()
-                .contains("not loaded")
-        );
-    }
-
-    #[test]
-    fn a_socket_on_a_lan_address_is_not_called_open_to_the_internet() {
-        let r = router(&[(
-            "cfg3",
-            "rule",
-            json!({"src": "wan", "proto": "tcp", "dest_port": "53", "target": "ACCEPT"}),
-        )]);
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(find(&o, "tcp", 53)["internet"], "restricted");
-    }
-
-    #[test]
-    fn without_nft_closed_becomes_unknown() {
-        let r = router(&[]).handle_exec(|e| {
-            (e.argv[0] == "nft").then(|| {
-                Ok(crate::router::ExecOutput {
-                    exit: 127,
-                    ..Default::default()
-                })
-            })
-        });
-        let o = run(&r.ctx(), &Args {}).unwrap();
-        assert_eq!(find(&o, "tcp", 22)["internet"], "unknown");
-        assert!(
-            find(&o, "tcp", 22)["internet_reason"]
-                .as_str()
-                .unwrap()
-                .contains("nft is not available")
-        );
-        assert_eq!(find(&o, "tcp", 9000)["scope"], "router_only");
-        assert_eq!(o.exit, 1);
-    }
-
-    #[test]
-    fn listing_failure_is_an_error() {
-        let e = run(&FakeRouter::new().ctx(), &Args {}).unwrap_err();
-        assert_eq!(e.exit_code(), 1);
-    }
-}
+#[path = "ports_tests.rs"]
+mod tests;

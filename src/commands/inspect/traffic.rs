@@ -4,7 +4,7 @@ use crate::context::Ctx;
 use crate::error::{Error, Result};
 use crate::model::number;
 use crate::outcome::{Outcome, table};
-use crate::router::{Call, Router};
+use crate::router::{Call, Exec, Router};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -108,12 +108,48 @@ fn rate(r: Option<f64>, reset: bool) -> String {
     }
 }
 
+/// A sample with the time it stands for. The router's own uptime, read before and after the
+/// counters, says when they were read; our clock includes the round trip of the call, which differs
+/// between the first sample (connecting) and the second.
+struct Timed {
+    counters: Vec<(String, bool, Counters)>,
+    router_secs: Option<f64>,
+    local_secs: f64,
+}
+
+fn uptime(router: &dyn Router) -> Option<f64> {
+    let out = router.exec(&Exec::read(["cat", "/proc/uptime"])).ok()?;
+    let text = out.text();
+    (out.exit == 0).then_some(())?;
+    text.split_whitespace().next()?.parse().ok()
+}
+
+fn timed(router: &dyn Router, base: Instant) -> Result<Timed> {
+    let (u0, l0) = (uptime(router), base.elapsed().as_secs_f64());
+    let counters = sample(router)?;
+    let (l1, u1) = (base.elapsed().as_secs_f64(), uptime(router));
+    Ok(Timed {
+        counters,
+        router_secs: u0.zip(u1).map(|(a, b)| (a + b) / 2.0),
+        local_secs: (l0 + l1) / 2.0,
+    })
+}
+
+/// Seconds between two samples and whose clock says so.
+fn between(a: &Timed, b: &Timed) -> (f64, &'static str) {
+    match a.router_secs.zip(b.router_secs) {
+        Some((x, y)) if y > x => (y - x, "router"),
+        _ => (b.local_secs - a.local_secs, "local"),
+    }
+}
+
 pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
-    let first = sample(&*ctx.router)?;
-    let started = Instant::now();
+    let base = Instant::now();
+    let first = timed(&*ctx.router, base)?;
     std::thread::sleep(Duration::from_secs(args.watch));
-    let second = sample(&*ctx.router)?;
-    let elapsed = started.elapsed().as_secs_f64();
+    let second = timed(&*ctx.router, base)?;
+    let (elapsed, clock) = between(&first, &second);
+    let (first, second) = (first.counters, second.counters);
     let mut rows = compare(&first, &second, elapsed);
     rows.retain(|r| r.device != "lo");
     rows.sort_by(|a, b| {
@@ -143,9 +179,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     }
     let mut text = table(&cells);
     text += &format!(
-        "Rates are averages over {elapsed:.1} s; byte, error and drop counts are totals since the device started.\n"
+        "Rates are averages over {elapsed:.1} s ({clock} clock); byte, error and drop counts are totals since the device started.\n"
     );
-    let data: Value = json!({ "seconds": elapsed, "devices": rows });
+    let data: Value = json!({ "seconds": elapsed, "clock": clock, "devices": rows });
     Ok(Outcome::new(data, text))
 }
 
@@ -185,26 +221,51 @@ mod tests {
         assert_eq!(rate(rows[1].rx_rate, true), "reset");
     }
 
-    #[test]
-    fn two_samples_are_taken_and_nothing_is_written() {
+    fn counting_router(uptimes: Option<Vec<&'static str>>) -> FakeRouter {
         let n = Arc::new(Mutex::new(0u64));
-        let n2 = n.clone();
         let r = FakeRouter::new().handle(move |call| {
             (call.object == "network.device").then(|| {
-                let mut k = n2.lock().unwrap();
+                let mut k = n.lock().unwrap();
                 *k += 1000;
                 Ok(json!({"eth0": {"up": true, "statistics": {"rx_bytes": *k, "tx_bytes": 7}}, "lo": {"statistics": {}}}))
             })
         });
+        let Some(values) = uptimes else { return r };
+        let next = Arc::new(Mutex::new(values.into_iter()));
+        r.handle_exec(move |e| {
+            (e.argv[0] == "cat").then(|| {
+                let v = next.lock().unwrap().next().unwrap_or("0.00 0.00");
+                Ok(crate::router::ExecOutput {
+                    stdout: format!("{v} 1.00\n").into(),
+                    ..Default::default()
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn the_routers_own_clock_times_the_samples() {
+        // The router says 2 s passed between the samples, whatever our sleep and round trips took.
+        let r = counting_router(Some(vec!["100.00", "100.00", "102.00", "102.00"]));
         let o = run(&r.ctx(), &Args { watch: 1 }).unwrap();
-        assert_eq!(r.sent().len(), 2);
+        assert_eq!(o.data["clock"], "router");
+        assert_eq!(o.data["seconds"], 2.0);
+        assert_eq!(o.data["devices"][0]["rx_rate"], 500.0);
         assert!(r.writes().is_empty());
-        let rx = o.data["devices"][0]["rx_rate"].as_f64().unwrap();
-        assert!(rx > 100.0 && rx <= 1000.0, "{rx}");
         assert_eq!(
             o.data["devices"].as_array().unwrap().len(),
             1,
             "lo is skipped"
         );
+    }
+
+    #[test]
+    fn without_a_router_clock_the_local_one_is_used_and_said() {
+        let r = counting_router(None);
+        let o = run(&r.ctx(), &Args { watch: 1 }).unwrap();
+        assert_eq!(o.data["clock"], "local");
+        let rx = o.data["devices"][0]["rx_rate"].as_f64().unwrap();
+        assert!(rx > 100.0 && rx <= 1000.0, "{rx}");
+        assert!(o.text.contains("local clock"));
     }
 }

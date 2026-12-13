@@ -134,10 +134,13 @@ pub fn parse_logread(output: &str) -> Vec<LogEntry> {
     output
         .lines()
         .filter_map(|line| {
-            let mut f = line.splitn(7, ' ').filter(|x| !x.is_empty());
-            let _ = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-            let tag = f.next()?;
-            let msg = line.split_once(tag)?.1.trim_start().to_string();
+            // The date has a padded day (`Dec  3`), so count words, not spaces.
+            let mut rest = line.trim_start();
+            for _ in 0..5 {
+                rest = rest.split_once(char::is_whitespace)?.1.trim_start();
+            }
+            let (tag, msg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            let msg = msg.trim_start().to_string();
             let (fac, lev) = tag.split_once('.')?;
             let facility = FACILITIES.iter().position(|n| *n == fac).unwrap_or(1) as u8;
             let kernel = facility == 0;
@@ -387,5 +390,14 @@ mod tests {
         let mut a = args();
         a.level = Some("loud".into());
         assert_eq!(run(&router().ctx(), &a).unwrap_err().exit_code(), 2);
+    }
+
+    #[test]
+    fn logread_dates_with_a_padded_day() {
+        let e = parse_logread("Sun Dec  3 10:00:00 2026 daemon.err dnsmasq[12]: failed to bind\n");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].msg, "dnsmasq[12]: failed to bind");
+        assert_eq!(e[0].program, "dnsmasq");
+        assert_eq!(e[0].severity, 3);
     }
 }
