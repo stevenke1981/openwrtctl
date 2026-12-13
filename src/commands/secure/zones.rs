@@ -317,6 +317,16 @@ impl Zones {
         [4, 6].into_iter().filter(open).collect()
     }
 
+    /// Local networks whose packets fall through to the defaults.
+    pub fn unzoned_locals(&self) -> Vec<&Interface> {
+        let local = |i: &&Interface| i.name != "loopback" && !i.faces_internet();
+        let devices = self.interfaces.iter().filter(|i| !i.device.is_empty());
+        devices
+            .filter(local)
+            .filter(|i| !self.unzoned(i).is_empty())
+            .collect()
+    }
+
     /// The zones the internet can come in through.
     pub fn wan(&self) -> Vec<&Zone> {
         self.zones

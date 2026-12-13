@@ -26,11 +26,13 @@ Conditions hold until they are over:
 | `new-release` | A newer stable release (info) |
 | `unreachable`, `identity-changed`, `sign-in-rejected` | The connection itself fails |
 | `unreadable` | A part could not be checked. Its earlier conditions stay open |
+| `audit-incomplete` | Audit items or other conditions could not be checked; it names them. "All clear" is only said when everything was checked |
 
 Events happened once: `restarted`, `wan-address`, `unexpected-sign-in` (outside of
 `security.allowed_networks`), `unknown-client` (when `alert.known_clients` is set), `config-changed`
 (which file in `/etc/config`, never its content), `log-gap` (the log was too short, so sign-ins may
-be missing), `first-run`, `state-damaged`, `push-failed`.
+be missing), `first-run`, `state-damaged`, `push-failed`. When the router's uptime cannot be read, a
+restart cannot be ruled out; every sign-in in the log is then reported, some perhaps a second time.
 
 ## Configuration
 

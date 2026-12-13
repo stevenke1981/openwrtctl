@@ -157,6 +157,13 @@ fn ssh_password(r: &mut Report) {
     if r.has(ID) {
         return;
     }
+    if runs("sshd").is_none() {
+        let why = match &r.facts.sockets {
+            Part::Known(_) => "the list of listening services does not name every program".into(),
+            other => other.reason(),
+        };
+        return r.skip(ID, format!("OpenSSH cannot be ruled out: {why}"));
+    }
     match (&running, saved.is_empty()) {
         (None, _) => r.skip(ID, r.facts.commands.reason()),
         (Some(_), false) => r.pass(ID, &["dropbear"], "SSH only accepts keys"),
@@ -209,14 +216,20 @@ fn web(r: &mut Report) {
             }
         }
         Some(sockets) => {
+            // Only uhttpd with readable settings is judged above.
+            let judged = r.facts.config("uhttpd").known().is_some();
             let mut sockets = sockets.iter().filter(|s| !s.loopback() && !s.udp);
             if let Some(s) = sockets.find(|s| {
-                let unknown = s.program.is_empty() && matches!(s.port, 80 | 8080);
-                OTHERS.contains(&s.program.as_str()) || unknown
+                let web = matches!(s.port, 80 | 8080) && !(judged && s.program == "uhttpd");
+                OTHERS.contains(&s.program.as_str()) || web
             }) {
+                let program = match s.program.as_str() {
+                    "" => "an unnamed program".to_string(),
+                    p => quote(p),
+                };
                 let found = format!(
-                    "not checked: another web server {} listens on port {}",
-                    quote(&s.program),
+                    "not checked: {program} serves the web on port {}, without settings this \
+                     audit knows",
                     s.port
                 );
                 r.add(ID, "other", Status::Skip, found, "");

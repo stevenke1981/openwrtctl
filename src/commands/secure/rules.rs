@@ -316,6 +316,43 @@ pub fn reachable_from(from: &str, sections: &[Section], installed: &[Section]) -
         .collect()
 }
 
+/// Zones that `from` may open any connection to, for both address families and at any time.
+pub fn fully_open_from(from: &str, sections: &[Section], installed: &[Section]) -> Vec<String> {
+    const LIMITS: &[&str] = &[
+        "src_ip",
+        "dest_ip",
+        "src_mac",
+        "src_port",
+        "ipset",
+        "mark",
+        "extra",
+        "helper",
+        "start_time",
+        "stop_time",
+        "start_date",
+        "stop_date",
+        "weekdays",
+        "monthdays",
+        "device",
+    ];
+    let both = |s: &Section| family(s).is_none();
+    let forwardings = active(sections, installed, "forwarding").map(|(s, ..)| s);
+    let rules = active(sections, installed, "rule").map(|(s, ..)| s);
+    let rules = rules.filter(|s| {
+        let t = Traffic::parse(s, "dest_port");
+        accepts(s)
+            && t.tcp.contains(&ALL)
+            && t.udp.contains(&ALL)
+            && LIMITS.iter().all(|l| s.get(l).is_none())
+    });
+    forwardings
+        .filter(|s| s.get("src") == Some(from) || s.get("src") == Some("*"))
+        .chain(rules.filter(|s| s.get("src") == Some(from) || s.get("src") == Some("*")))
+        .filter(|s| both(s))
+        .filter_map(|s| Some(s.get("dest")?.to_string()))
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "rules_tests.rs"]
 mod tests;

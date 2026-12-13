@@ -64,10 +64,29 @@ fn a_good_router_passes() {
 fn nothing_passes_when_nothing_can_be_read() {
     for code in [4, 6, 9] {
         let r = FakeRouter::new().handle(move |c| Some(Err(crate::testing::ubus_error(c, code))));
-        for f in findings(&r) {
+        let all = findings(&r);
+        for f in &all {
             assert_eq!(f.status, Status::Skip, "{f:?}");
         }
+        assert_eq!(exit(&all), 1);
+        let text = render(&all);
+        let n = ITEMS.len();
+        assert!(
+            text.contains(&format!("incomplete: {n} items were not checked")),
+            "{text}"
+        );
     }
+}
+
+#[test]
+fn a_skipped_item_needs_attention_unless_accepted() {
+    let all = findings(&router().fails("log", "read", 6));
+    assert!(all.iter().all(|f| f.status != Status::Fail));
+    assert_eq!(status(&all, "sign-in-failures"), [Status::Skip]);
+    assert_eq!(exit(&all), 1);
+    let mut ctx = router().fails("log", "read", 6).ctx();
+    ctx.config.security.accepted = vec!["sign-in-failures".into(), "sign-in-unexpected".into()];
+    assert_eq!(exit(&findings_of(&ctx)), 0);
 }
 
 #[test]
@@ -296,6 +315,33 @@ fn sign_in() {
     assert_eq!(status(&all, "web-https"), [Status::Warn]);
 }
 
+#[test]
+fn servers_that_cannot_be_ruled_out_are_not_checked() {
+    // dropbear's settings are fine, but OpenSSH may run beside it.
+    let all = findings(&router().prints(&["netstat"], ""));
+    assert_eq!(status(&all, "ssh-password"), [Status::Skip]);
+    let unnamed = "tcp 0 0 0.0.0.0:2222 0.0.0.0:* LISTEN -\n";
+    let all = findings(&router().prints(&["netstat"], unnamed));
+    assert_eq!(status(&all, "ssh-password"), [Status::Skip]);
+
+    // A web server without the settings of uhttpd.
+    let configs = json!({"configs": ["firewall", "network", "dropbear", "wireless", "dhcp"]});
+    for program in ["uhttpd", "python3", "-"] {
+        let line = format!("tcp 0 0 0.0.0.0:80 0.0.0.0:* LISTEN 5/{program}\n");
+        let line = line.replace("5/-", "-");
+        let r = router()
+            .on("uci", "configs", configs.clone())
+            .prints(&["netstat"], line.leak());
+        assert_eq!(
+            status(&findings(&r), "web-https"),
+            [Status::Skip],
+            "{program}"
+        );
+    }
+    let r = router().on("uci", "configs", configs);
+    assert_eq!(status(&findings(&r), "web-https"), [Status::Skip]);
+}
+
 fn with_log(lines: &[&str]) -> FakeRouter {
     let log: Vec<Value> = lines
         .iter()
@@ -503,4 +549,26 @@ fn custom_rules_cannot_be_judged() {
     ));
     let all = findings(&router().uci("firewall", &s));
     assert_eq!(status(&all, "firewall-custom"), [Status::Skip]);
+}
+
+#[test]
+fn port_forwards_of_other_tables_are_not_called_closed() {
+    let docker = "table ip nat {\n\tchain DOCKER {\n\t\tiifname != \"docker0\" tcp dport 22 \
+        dnat to 172.17.0.2:22\n\t}\n}\n";
+    let text: &'static str = format!("{RULESET}{docker}").leak();
+    let all = findings(&router().prints(&["nft"], text));
+    for id in [
+        "firewall-running",
+        "wan-ssh",
+        "port-forward",
+        "firewall-custom",
+    ] {
+        assert_eq!(status(&all, id), [Status::Skip], "{id}");
+    }
+    let running = all.iter().find(|f| f.id == "firewall-running").unwrap();
+    assert!(
+        running.found.contains("table ip nat chain DOCKER"),
+        "{}",
+        running.found
+    );
 }

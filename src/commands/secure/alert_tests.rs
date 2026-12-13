@@ -179,6 +179,24 @@ fn what_cannot_be_read_is_reported() {
 }
 
 #[test]
+fn skipped_audit_items_are_no_all_clear() {
+    use crate::commands::secure::fixtures::RULESET;
+    let docker = "table ip nat {\n\tchain DOCKER {\n\t\ttcp dport 22 dnat to 172.17.0.2\n\t}\n}\n";
+    let text: &'static str = format!("{RULESET}{docker}").leak();
+    let b = Bench::new();
+    let o = b
+        .pass(&healthy().prints(&["nft"], text), T0, args(false))
+        .unwrap();
+    assert_eq!(keys(&o.data["alerts"]), ["Warning audit-incomplete"]);
+    assert_eq!(o.exit, 1);
+    assert!(!o.text.contains("All clear"), "{}", o.text);
+    assert!(o.text.contains("wan-ssh"), "{}", o.text);
+    // Once everything can be checked again, the condition is over.
+    let o = b.pass(&healthy(), T0 + 600, args(false)).unwrap();
+    assert!(o.text.contains("All clear"), "{}", o.text);
+}
+
+#[test]
 fn events_are_changes_since_the_last_run() {
     let mut b = Bench::new();
     b.known = vec!["00-00-5E-00-53-01".into()];
@@ -246,6 +264,15 @@ fn sign_ins_survive_restarts_gaps_and_unreadable_logs() {
     let b = Bench::new();
     b.alerts(&quiet, T0, false);
     let r = healthy().on("system", "info", info(60)).on(
+        "log",
+        "read",
+        log(&[(3, INTRUDER), (99, "kernel: x")]),
+    );
+    assert!(b.alerts(&r, T0 + 600, false).contains(&found));
+    // It started again and has grown past the old number; the uptime is not known.
+    let b = Bench::new();
+    b.alerts(&quiet, T0, false);
+    let r = healthy().fails("system", "info", 6).on(
         "log",
         "read",
         log(&[(3, INTRUDER), (99, "kernel: x")]),

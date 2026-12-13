@@ -2,7 +2,9 @@ use super::connection::CONNECTION;
 use super::*;
 use crate::apply::UciValue;
 use crate::commands::secure::facts::ROOT_KEYS;
-use crate::commands::secure::fixtures::{Sections, router, service_list, zones_default};
+use crate::commands::secure::fixtures::{
+    Sections, interfaces, router, service_list, zones_default,
+};
 use crate::config::Config;
 use crate::router::Call;
 use crate::router::SessionInfo;
@@ -243,6 +245,92 @@ fn the_default_forward_is_closed_only_when_the_internet_stays() {
     assert_eq!(refused, ["wan-lan "]);
 }
 
+/// The default settings with the default `forward` open and another local network, `name`.
+fn with_network(name: &str, zone: Option<Value>) -> FakeRouter {
+    let mut s = zones_default();
+    s[0].2["forward"] = json!("ACCEPT");
+    s.extend(zone.map(|z| ("cfg30", "zone", z)));
+    let mut i = interfaces();
+    let device = format!("br-{name}");
+    i.as_array_mut().unwrap().push(json!({"interface": name, "up": true, "proto": "static",
+        "device": device, "l3_device": device, "ipv4-address": [{"address": "198.51.100.1", "mask": 24}]}));
+    router()
+        .uci("firewall", &s)
+        .on("network.interface", "dump", json!({ "interface": i }))
+}
+
+fn reason(data: &Value) -> &str {
+    data["refused"][0]["reason"].as_str().unwrap()
+}
+
+#[test]
+fn the_default_forward_stays_while_any_zone_needs_it() {
+    let guest = json!({"name": "guest", "network": ["guest"], "input": "REJECT"});
+    let r = with_network("guest", Some(guest.clone()));
+    let data = planned(&r.ctx(), &r, &all());
+    assert_eq!(summary(&data), (vec![], vec!["wan-lan ".to_string()]));
+    assert!(reason(&data).contains("zone \"guest\"") && !reason(&data).contains("lan\""));
+    // With its own forwarding, the question names every zone that keeps the internet.
+    let mut fw = zones_default();
+    fw[0].2["forward"] = json!("ACCEPT");
+    fw.extend([("cfg30", "zone", guest)]);
+    fw.push((
+        "cfg31",
+        "forwarding",
+        json!({"src": "guest", "dest": "wan"}),
+    ));
+    let r = with_network("guest", None).uci("firewall", &fw);
+    let e = run(&r.ctx(), &all(), false, &releases).unwrap_err();
+    assert!(
+        e.to_string().contains("zone \"lan\", zone \"guest\""),
+        "{e}"
+    );
+    assert_eq!(
+        summary(&planned(&r.ctx(), &r, &all())).0,
+        ["wan-lan  forward=REJECT"]
+    );
+    // A rule for one port is no internet connection.
+    let mut s = zones_default();
+    s[0].2["forward"] = json!("ACCEPT");
+    s[3] = (
+        "cfg04",
+        "rule",
+        json!({"src": "lan", "dest": "wan", "dest_port": "443", "target": "ACCEPT"}),
+    );
+    let r = router().uci("firewall", &s);
+    assert_eq!(summary(&planned(&r.ctx(), &r, &all())).1, ["wan-lan "]);
+    // A local network in no zone.
+    let r = with_network("iot", None);
+    let data = planned(&r.ctx(), &r, &all());
+    assert!(
+        reason(&data).contains("\"iot\" in no zone"),
+        "{}",
+        reason(&data)
+    );
+}
+
+#[test]
+fn rules_for_every_port_are_reported_not_switched_off() {
+    let mut s = zones_default();
+    s.push((
+        "cfg25",
+        "rule",
+        json!({"name": "VPN", "src": "wan", "target": "ACCEPT"}),
+    ));
+    s.push((
+        "cfg26",
+        "rule",
+        json!({"name": "All", "src": "wan", "proto": "all", "target": "ACCEPT"}),
+    ));
+    let r = router().uci("firewall", &s);
+    let data = planned(&r.ctx(), &r, &all());
+    assert_eq!(
+        summary(&data),
+        (vec![], vec!["wan-ssh VPN".into(), "wan-ssh All".into()])
+    );
+    assert!(reason(&data).contains("every port"));
+}
+
 #[test]
 fn accepted_and_unselected_items_stay() {
     let r = router().uci("firewall", &open_firewall());
@@ -386,6 +474,11 @@ fn weak_wifi(client: &'static str) -> FakeRouter {
                     "wifi-iface",
                     json!({"ssid": "C", "encryption": "wep", "key": "SECRETSECRET"}),
                 ),
+                (
+                    "d",
+                    "wifi-iface",
+                    json!({"ssid": "D", "encryption": "none", "key": "OLDSECRET123"}),
+                ),
             ],
         )
         .prints(&["hostapd"], "")
@@ -418,7 +511,14 @@ fn wifi_is_changed_over_a_cable_only() {
             "wifi-encryption A encryption=sae-mixed"
         ]
     );
-    assert_eq!(refused, ["wifi-encryption B", "wifi-encryption C"]);
+    assert_eq!(
+        refused,
+        [
+            "wifi-encryption B",
+            "wifi-encryption C",
+            "wifi-encryption D"
+        ]
+    );
 
     for r in [
         weak_wifi("00:00:5e:00:53:01"),
