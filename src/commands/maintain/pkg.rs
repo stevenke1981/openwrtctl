@@ -1,4 +1,5 @@
 use super::size;
+use crate::config::Transport;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
 use crate::model::number;
@@ -286,13 +287,35 @@ fn install(ctx: &Ctx, names: &[String], dry_run: bool, force: bool) -> Result<Ou
     ))
 }
 
+/// What openwrtctl itself needs when it runs on the router: ucode keeps secrets out of process
+/// lists. `libucode` is followed by an ABI version.
+const LOCAL_NEEDS: [&str; 4] = ["openwrtctl", "ucode", "ucode-mod-fs", "ucode-mod-ubus"];
+
+/// Why a package must stay, if it must.
+fn stays(name: &str, transport: Transport) -> Option<&'static str> {
+    if essential(name, transport) {
+        return Some("the router needs it to start or to stay reachable");
+    }
+    let libucode = name
+        .strip_prefix("libucode")
+        .is_some_and(|abi| abi.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    match transport == Transport::Local && (LOCAL_NEEDS.contains(&name) || libucode) {
+        true if name == "openwrtctl" => Some(
+            "this program runs on the router from it; remove it with the package manager itself",
+        ),
+        true => Some("openwrtctl runs on this router and needs it"),
+        false => None,
+    }
+}
+
 fn remove(ctx: &Ctx, names: &[String], dry_run: bool, force: bool) -> Result<Outcome> {
     let names = check_names(names)?;
     let transport = ctx.config.router.transport;
-    if let Some(name) = names.iter().find(|n| essential(n, transport)) {
-        return Err(Error::failed(format!(
-            "{name} stays: the router needs it to start or to stay reachable"
-        )));
+    if let Some((name, why)) = names
+        .iter()
+        .find_map(|n| stays(n, transport).map(|why| (n, why)))
+    {
+        return Err(Error::failed(format!("{name} stays: {why}")));
     }
     let router = ctx.router.as_ref();
     let manager = Manager::detect(router)?;
@@ -312,9 +335,12 @@ fn remove(ctx: &Ctx, names: &[String], dry_run: bool, force: bool) -> Result<Out
         }
     }
     let gone = manager.removal(router, &names)?;
-    if let Some(name) = gone.iter().find(|n| essential(n, transport)) {
+    if let Some((name, why)) = gone
+        .iter()
+        .find_map(|n| stays(n, transport).map(|why| (n, why)))
+    {
         return Err(Error::failed(format!(
-            "{name} stays: it would be removed together with {}, and the router needs it to start or to stay reachable",
+            "{name} stays: it would be removed together with {}, and {why}",
             names.join(", ")
         )));
     }
@@ -364,7 +390,6 @@ fn remove(ctx: &Ctx, names: &[String], dry_run: bool, force: bool) -> Result<Out
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Transport;
     use crate::testing::{FakeRouter, Sent};
 
     /// An `apk` router where `tcpdump` can be installed and removed.
@@ -502,6 +527,25 @@ mod tests {
         let e = go(&r, true, Transport::Ssh, del(&["nothing"], false)).unwrap_err();
         assert!(e.to_string().contains("not installed"), "{e}");
         assert!(r.writes().is_empty());
+    }
+
+    #[test]
+    fn on_the_router_what_openwrtctl_needs_stays() {
+        let r = router(8000, true);
+        for name in [
+            "ucode",
+            "ucode-mod-ubus",
+            "ucode-mod-fs",
+            "libucode20230711",
+            "openwrtctl",
+        ] {
+            let e = go(&r, true, Transport::Local, del(&[name], false)).unwrap_err();
+            assert!(e.to_string().contains("stays"), "{e}");
+            assert!(stays(name, Transport::Ssh).is_none(), "{name}");
+        }
+        assert!(r.sent().is_empty());
+        assert!(stays("dropbear", Transport::Local).is_some());
+        assert!(stays("libucode-extra", Transport::Local).is_none());
     }
 
     #[test]

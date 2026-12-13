@@ -42,6 +42,8 @@ pub struct World {
     pub yes: bool,
     /// From this check on (1 is the first), a settings change waits for its confirmation.
     pub unfinished_change: Option<usize>,
+    /// openwrtctl runs on the router itself.
+    pub local: bool,
 }
 
 impl Default for World {
@@ -62,6 +64,7 @@ impl Default for World {
             args: InstallArgs::default(),
             yes: true,
             unfinished_change: None,
+            local: false,
         }
     }
 }
@@ -187,6 +190,9 @@ impl World {
         let router = self.router();
         let mut ctx = router.ctx();
         ctx.yes = self.yes;
+        if self.local {
+            ctx.config.router.transport = crate::config::Transport::Local;
+        }
         let mut args = self.args;
         if let Some(name) = args.file.take() {
             let file = folder.path().join(name);

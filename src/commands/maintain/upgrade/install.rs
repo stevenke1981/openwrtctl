@@ -1,6 +1,6 @@
 use super::super::backup;
 use super::super::transfer::TempDir;
-use super::super::wait::{Mark, lost, until_back};
+use super::super::wait::{Mark, ends_with_router, lost, until_back};
 use super::super::{Env, local, pending, progress, size};
 use super::{InstallArgs, choose, fetch, fetch_official, gate};
 use crate::context::Ctx;
@@ -20,6 +20,8 @@ use std::time::Duration;
 const PATIENCE: Duration = Duration::from_secs(900);
 /// `sysupgrade` reported an error: long enough to see whether the router goes down anyway.
 const DOUBT: Duration = Duration::from_secs(90);
+/// On the router itself: sysupgrade ends every program within seconds once it really starts.
+const STILL_HERE: Duration = Duration::from_secs(20);
 
 struct Candidate {
     data: Vec<u8>,
@@ -51,11 +53,12 @@ pub fn run(ctx: &Ctx, env: &Env, args: &InstallArgs) -> Result<Outcome> {
                 with_packages: false,
             }
         }
-        None => match load(router, env, args, &board, &releases, &changes)? {
+        None => match load(ctx, env, args, &board, &releases, &changes)? {
             Loaded::Image(c) => *c,
             Loaded::Nothing(outcome) => return Ok(outcome),
         },
     };
+    let mut candidate = candidate;
     let image = &candidate.metadata;
 
     gate::fits(image, &board)?;
@@ -67,7 +70,16 @@ pub fn run(ctx: &Ctx, env: &Env, args: &InstallArgs) -> Result<Outcome> {
     // the upgrade would end its watchdog.
     pending::check(router)?;
 
-    let text = facts(&candidate, &board, &changes, &notes);
+    let here = ends_with_router(ctx);
+    let mut text = facts(&candidate, &board, &changes, &notes);
+    if here {
+        text += &format!(
+            "Note:     openwrtctl runs on this router. It ends when the installation starts and \
+             cannot see the router come back. Its backup is saved on the router in {}, which the \
+             upgrade does not keep\n",
+            env.backups.display()
+        );
+    }
     let mut result = json!({
         "installed": false,
         "dry_run": args.dry_run,
@@ -100,8 +112,28 @@ pub fn run(ctx: &Ctx, env: &Env, args: &InstallArgs) -> Result<Outcome> {
         .map_err(|e| Error::failed(format!("no backup, so nothing was installed: {e}")))?;
     progress(&format!("Saved the settings to {}", file.display()));
     result["backup"] = json!(saved.file);
+    if here {
+        ctx.confirm(&format!(
+            "The backup is {} on this router, and the upgrade does not keep it. Copy it to another computer now, for example with scp. Install?",
+            file.display()
+        ))?;
+    }
 
-    flash(ctx, env, &candidate).map_err(|e| explain(e, &file))?;
+    let data = std::mem::take(&mut candidate.data);
+    if flash(ctx, env, data).map_err(|e| explain(e, &file))? == Flashed::Started {
+        result["installed"] = json!(null);
+        result["requested"] = json!(true);
+        let text = format!(
+            "{} is installing {} {} and restarts. openwrtctl ran on it and ends with it, so it \
+             cannot check the result: sign in again in a few minutes and run openwrtctl upgrade \
+             check.\nBackup of the old settings, unless you copied it: {} (gone after the upgrade)\n",
+            safe(&board.model),
+            safe(&image.distribution),
+            safe(&image.version),
+            file.display()
+        );
+        return Ok(Outcome::new(result, text));
+    }
 
     let now = Board::load(router).map_err(|e| explain(e, &file))?;
     result["running"] = json!(now.version);
@@ -141,14 +173,20 @@ enum Loaded {
 
 /// Finds and downloads the image when no file was given.
 fn load(
-    router: &dyn crate::router::Router,
+    ctx: &Ctx,
     env: &Env,
     args: &InstallArgs,
     board: &Board,
     releases: &Releases,
     changes: &Result<Changes>,
 ) -> Result<Loaded> {
+    let router = ctx.router.as_ref();
     let net = env.net.as_ref();
+    // On the router itself the download needs room in memory twice: here, then in /tmp.
+    let room = |bytes: Option<u64>| match bytes {
+        Some(b) if ends_with_router(ctx) => gate::memory_for_download(ctx, b),
+        _ => Ok(()),
+    };
     let version = choose(releases, board, args.version.as_deref())?;
     // These need no download: say no before several megabytes are loaded.
     let expected = Metadata {
@@ -190,9 +228,11 @@ fn load(
         progress(&format!("Sending to {what}"));
         let sleep = |t: Duration| env.clock.sleep(t);
         let built = asu::build(net, &body, rootfs.as_deref(), &sleep, &|t| progress(t))?;
+        room(built.size)?;
         let data = fetch(env, &built.url, &built.sha256, built.size)?;
         (data, built.url)
     } else {
+        room(official.size)?;
         (fetch_official(env, &official)?, official.url.clone())
     };
     let metadata = image::read(&data)?.metadata;
@@ -238,19 +278,32 @@ fn facts(c: &Candidate, board: &Board, changes: &Result<Changes>, notes: &[Strin
     lines.iter().map(|l| safe(l) + "\n").collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Flashed {
+    /// The router is back with the new firmware.
+    Back,
+    /// On the router itself: the installation started, and ends this program.
+    Started,
+}
+
 /// Uploads the image, lets the router check it, installs it and waits for the restart.
-fn flash(ctx: &Ctx, env: &Env, c: &Candidate) -> Result<()> {
+fn flash(ctx: &Ctx, env: &Env, data: Vec<u8>) -> Result<Flashed> {
     let router = ctx.router.as_ref();
     let nothing = |e: Error| Error::failed(format!("nothing was installed: {e}"));
     let mut tmp = TempDir::create(router).map_err(nothing)?;
-    let total = size(c.data.len() as u64);
+    let total = size(data.len() as u64);
     let report = |done: usize| progress(&format!("Uploaded {} of {total}", size(done as u64)));
     let path = tmp
-        .upload("firmware.bin", &c.data, &report)
+        .upload("firmware.bin", &data, &report)
         .map_err(nothing)?;
+    // On the router itself the copy in /tmp is the one that counts; this one only takes memory.
+    drop(data);
     accepted(ctx, &path).map_err(nothing)?;
     pending::check(router).map_err(nothing)?;
 
+    if ends_with_router(ctx) {
+        return start_here(ctx, env, tmp, &path);
+    }
     let mark = Mark::now(router, env.clock.as_ref()).map_err(nothing)?;
     progress("Installing. Do not cut the power.");
     let exec = Exec::write(["sysupgrade", &path]).timeout(180);
@@ -274,7 +327,7 @@ fn flash(ctx: &Ctx, env: &Env, c: &Candidate) -> Result<()> {
         match until_back(ctx, env.clock.as_ref(), mark, DOUBT) {
             Ok(_) => {
                 tmp.keep();
-                return Ok(());
+                return Ok(Flashed::Back);
             }
             // It answers and did not restart: nothing reads the image, which `tmp` removes.
             Err(Error::Failed(_)) => {
@@ -291,7 +344,41 @@ fn flash(ctx: &Ctx, env: &Env, c: &Candidate) -> Result<()> {
     }
     // The file is read while the flash is written: it must stay, whatever the connection reports.
     tmp.keep();
-    until_back(ctx, env.clock.as_ref(), mark, PATIENCE).map(|_| ())
+    until_back(ctx, env.clock.as_ref(), mark, PATIENCE).map(|_| Flashed::Back)
+}
+
+/// On the router itself: sysupgrade ends this program, so nothing waits for the router.
+fn start_here(ctx: &Ctx, env: &Env, mut tmp: TempDir, path: &str) -> Result<Flashed> {
+    progress(
+        "Installing. Do not cut the power. sysupgrade now closes every program on the router, \
+         this one too, writes the flash and restarts.",
+    );
+    let exec = Exec::write(["sysupgrade", path]).timeout(180);
+    match ctx.router.exec(&exec) {
+        // Handed over to procd, which is about to end this program.
+        Ok(o) if o.exit == 0 => {
+            tmp.keep();
+            Ok(Flashed::Started)
+        }
+        // Still running a while later: the installation did not start, so `tmp` can go.
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            env.clock.sleep(STILL_HERE);
+            Err(Error::failed(format!(
+                "sysupgrade on the router stopped, and the old firmware still runs: {said}"
+            )))
+        }
+        Err(Error::NotSent(m)) => Err(Error::NotSent(format!("nothing was installed: {m}"))),
+        Err(e) => {
+            tmp.keep();
+            env.clock.sleep(STILL_HERE);
+            Err(Error::failed(format!(
+                "{e}. openwrtctl still runs {} seconds later, so the installation most likely did \
+                 not start. The image stays in {path} until the router restarts",
+                STILL_HERE.as_secs()
+            )))
+        }
+    }
 }
 
 /// The router's own checks: board, flash layout and, where it is set up, the signature.

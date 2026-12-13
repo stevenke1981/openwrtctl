@@ -30,7 +30,9 @@ fn find_shell() -> Option<PathBuf> {
     };
     let found = candidates.iter().map(PathBuf::from).find(works);
     if found.is_none() {
-        assert!(cfg!(windows), "a Unix system without sh");
+        if !cfg!(windows) {
+            panic!("a Unix system without sh");
+        }
         eprintln!("skipped: no sh on this computer");
     }
     found

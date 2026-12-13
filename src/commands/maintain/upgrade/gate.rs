@@ -72,6 +72,16 @@ const TMP_RESERVE: u64 = 1 << 20;
 
 /// The image fits into /tmp, which is memory, and leaves enough for the installation.
 pub fn memory(ctx: &Ctx, bytes: u64) -> Result<()> {
+    room(ctx, bytes, bytes)
+}
+
+/// Before a download on the router itself, where the image is in openwrtctl's own memory first
+/// and then once more in /tmp.
+pub fn memory_for_download(ctx: &Ctx, bytes: u64) -> Result<()> {
+    room(ctx, bytes.saturating_mul(2), bytes)
+}
+
+fn room(ctx: &Ctx, memory_needed: u64, tmp_needed: u64) -> Result<()> {
     let info = ctx.router.call(&Call::read("system", "info"))?;
     // 0 comes from kernels that do not tell.
     let memory = number(&info["memory"], "available")
@@ -86,8 +96,12 @@ pub fn memory(ctx: &Ctx, bytes: u64) -> Result<()> {
         ));
     };
     for (what, free, need) in [
-        ("memory", memory, bytes.saturating_add(MEMORY_RESERVE)),
-        ("space in /tmp", tmp, bytes.saturating_add(TMP_RESERVE)),
+        (
+            "memory",
+            memory,
+            memory_needed.saturating_add(MEMORY_RESERVE),
+        ),
+        ("space in /tmp", tmp, tmp_needed.saturating_add(TMP_RESERVE)),
     ] {
         if free < need {
             return Err(Error::failed(format!(

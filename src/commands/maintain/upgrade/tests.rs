@@ -519,3 +519,67 @@ fn nothing_to_do_on_the_newest_release() {
     assert!(r.router.writes().is_empty());
     assert!(r.result.unwrap().text.contains("already installed"));
 }
+
+#[test]
+fn on_the_router_itself_it_installs_and_does_not_wait_for_itself() {
+    let r = World {
+        local: true,
+        flash: Flash::Works,
+        ..Default::default()
+    }
+    .run();
+    let o = r.result.as_ref().unwrap();
+    assert_eq!(r.steps(), ["backup", "upload", "test", "flash"]);
+    assert_eq!(o.data["installed"], serde_json::Value::Null);
+    assert_eq!(o.data["requested"], true);
+    assert!(o.text.contains("ends with it"), "{}", o.text);
+    assert!(o.text.contains("gone after the upgrade"), "{}", o.text);
+    // Nothing is asked after sysupgrade, and its image stays.
+    let sent = r.router.sent();
+    let flashed = sent
+        .iter()
+        .rposition(|s| matches!(s, Sent::Exec(e) if e.argv[0] == "sysupgrade" && e.argv.len() == 2))
+        .unwrap();
+    assert_eq!(sent.len(), flashed + 1, "{:?}", &sent[flashed..]);
+}
+
+#[test]
+fn on_the_router_itself_a_refusal_is_reported_and_the_image_removed() {
+    let r = World {
+        local: true,
+        flash: Flash::Refuses,
+        ..Default::default()
+    }
+    .run();
+    let e = r.error();
+    assert!(
+        e.contains("old firmware still runs") && e.contains("Cannot save config"),
+        "{e}"
+    );
+    let removed = |s: &Sent| matches!(s, Sent::Exec(e) if e.argv[0] == "rm");
+    assert!(r.router.sent().iter().any(removed));
+}
+
+#[test]
+fn on_the_router_itself_the_download_needs_memory_twice() {
+    let len = image("25.12.6").len() as u64;
+    let memory = (8 << 20) + len + len / 2;
+    // Enough for one copy in /tmp ...
+    World {
+        memory,
+        ..Default::default()
+    }
+    .run()
+    .result
+    .unwrap();
+    // ... but not for openwrtctl's own copy as well; nothing is downloaded then.
+    let r = World {
+        memory,
+        local: true,
+        ..Default::default()
+    }
+    .run();
+    r.refused("free memory");
+    let image_asked = r.net.sent().iter().any(|q| q.url.ends_with(".bin"));
+    assert!(!image_asked);
+}

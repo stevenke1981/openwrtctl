@@ -266,9 +266,9 @@ fn here(router: &dyn Router, report: &mut Report) {
     };
     let out = match router.exec(&Exec::read(["sh", "-c", HERE])) {
         Ok(out) => out.text(),
+        // The error says what to do instead.
         Err(e) => {
-            let next = "on other computers, reach the router with `openwrtctl setup HOST`";
-            report.fail("system", &e, next);
+            report.fail("system", &e, "");
             for names in later() {
                 report.skip(names, "not on an OpenWrt router");
             }

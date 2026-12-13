@@ -128,6 +128,9 @@ fn list(ctx: &Ctx) -> Result<(Vec<Service>, bool)> {
 fn critical(name: &str, transport: Transport) -> Option<&'static str> {
     let why = match name {
         "network" => "it brings up every interface",
+        "dropbear" if transport == Transport::Local => {
+            "it is the SSH server, which probably carries the session that runs openwrtctl"
+        }
         "dropbear" => "it is the SSH server",
         "firewall" => "it sets up the rules and the address translation for the internet",
         // `boot` prepares the system for everything else.
@@ -136,6 +139,9 @@ fn critical(name: &str, transport: Transport) -> Option<&'static str> {
         "dnsmasq" => "it gives the devices their addresses (DHCP) and names (DNS)",
         "odhcpd" => "it gives the devices their IPv6 addresses and routes",
         "sshd" if transport == Transport::Ssh => "it is the SSH server of this connection",
+        "sshd" if transport == Transport::Local => {
+            "it can be the SSH server of the session that runs openwrtctl"
+        }
         "uhttpd" | "rpcd" | "nginx" if transport == Transport::Http => "it carries this connection",
         _ => return None,
     };
@@ -186,10 +192,18 @@ fn act(ctx: &Ctx, clock: &dyn Clock, target: &Target, action: &str) -> Result<Ou
             format!("Would {action} {name}.\n"),
         ));
     }
-    let warning = if critical.is_some() && !matches!(action, "start" | "enable") {
-        " This can cut the connection to the router."
-    } else {
-        ""
+    let local = ctx.config.router.transport == Transport::Local;
+    let warning = match (
+        critical.is_some() && !matches!(action, "start" | "enable"),
+        local,
+    ) {
+        (false, _) => "",
+        (true, false) => " This can cut the connection to the router.",
+        // openwrtctl is a child of that session: it ends with it, and the action may stop halfway.
+        (true, true) => {
+            " This can end your own session on the router, and openwrtctl with it; use screen or \
+             tmux, or another way in, to see the result."
+        }
     };
     ctx.confirm(&format!("Service {name}: {action}?{warning}"))?;
 
@@ -366,6 +380,39 @@ mod tests {
         }
         let uhttpd = Command::Stop(on("uhttpd", false, false));
         go(&router(true), true, Transport::Ssh, uhttpd).unwrap();
+    }
+
+    #[test]
+    fn on_the_router_stopping_the_ssh_server_needs_force_and_says_why() {
+        let r = router(true);
+        let e = go(
+            &r,
+            true,
+            Transport::Local,
+            Command::Stop(on("dropbear", false, false)),
+        );
+        let e = e.unwrap_err().to_string();
+        assert!(
+            e.contains("session that runs openwrtctl") && e.contains("--force"),
+            "{e}"
+        );
+        assert!(r.writes().is_empty());
+        // Restarting is allowed, but the question says what can happen.
+        let e = go(
+            &r,
+            false,
+            Transport::Local,
+            Command::Restart(on("dropbear", false, false)),
+        );
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("end your own session"), "{e}");
+        go(
+            &r,
+            true,
+            Transport::Local,
+            Command::Stop(on("uhttpd", false, false)),
+        )
+        .unwrap();
     }
 
     #[test]
