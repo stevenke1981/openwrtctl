@@ -118,8 +118,9 @@ fn check(ctx: &Ctx, env: &Env) -> Result<Outcome> {
             );
         }
     }
-    let image =
-        Profiles::load(net, next, &board.target).and_then(|p| p.sysupgrade(&board.board_name));
+    let rootfs = rootfs(ctx.router.as_ref());
+    let image = Profiles::load(net, next, &board.target)
+        .and_then(|p| p.sysupgrade(&board.board_name, rootfs.as_deref()));
     if due {
         text += &format!("Next step: OpenWrt {next}");
         if next < releases.stable {
@@ -153,6 +154,15 @@ fn check(ctx: &Ctx, env: &Env) -> Result<Outcome> {
         "image_error": image.as_ref().err().map(|e| e.to_string()),
     });
     Ok(Outcome::new(data, text).with_exit(u8::from(due || !supported)))
+}
+
+/// The file system the router runs from, when `system board` says it.
+fn rootfs(router: &dyn crate::router::Router) -> Option<String> {
+    let board = router
+        .call(&crate::router::Call::read("system", "board"))
+        .ok()?;
+    let fs = crate::model::text(&board, "rootfs_type");
+    (!fs.is_empty()).then_some(fs)
 }
 
 /// The release to get: the one that was asked for, else the next step.
@@ -211,8 +221,8 @@ fn download(
     let board = Board::load(ctx.router.as_ref())?;
     let releases = Releases::load(env.net.as_ref())?;
     let version = choose(&releases, &board, version)?;
-    let image =
-        Profiles::load(env.net.as_ref(), version, &board.target)?.sysupgrade(&board.board_name)?;
+    let image = Profiles::load(env.net.as_ref(), version, &board.target)?
+        .sysupgrade(&board.board_name, rootfs(ctx.router.as_ref()).as_deref())?;
     let file = output.map_or_else(|| PathBuf::from(&image.name), Path::to_path_buf);
     local::check_free(&file, force)?;
     let data = fetch_official(env, &image)?;

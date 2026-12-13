@@ -194,8 +194,16 @@ SSIDs, log lines) is data: keep tool approval on in your client.
 - A setting is read back after it was changed.
 - A part that cannot be read is shown as unreadable with the reason, never as good, and does not
   hide the rest of a report.
+- Backups, restores and firmware upgrades wait until a settings change is confirmed or undone:
+  they would otherwise save or flash settings that nobody confirmed.
+- Removing packages or stopping services that connections depend on (Wi-Fi, DHCP, network
+  drivers, the SSH or web server) needs `--force`; packages the router cannot start without are
+  never removed.
 - No telemetry. openwrtctl talks only to the router you configure, to `downloads.openwrt.org`
-  for `upgrade` and the release checks, and, if you ask for it, to your webhook.
+  for `upgrade` and the release checks (also the `upgrade_check`, `audit` and `alert` tools of
+  the MCP server), to `sysupgrade.openwrt.org` only for `upgrade install --with-packages` (it gets
+  the model, the release and the names of your added and removed packages), and, if you ask for
+  it, to your webhook.
 
 ## Exit codes
 

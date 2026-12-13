@@ -39,10 +39,12 @@ pub fn request(version: Version, target: &str, profile: &str, packages: &Changes
     })
 }
 
-/// Orders the image and waits for it. `sleep` and `progress` are called between questions.
+/// Orders the image and waits for it. `rootfs` is the file system the router runs from.
+/// `sleep` and `progress` are called between questions.
 pub fn build(
     net: &dyn Fetch,
     body: &Value,
+    rootfs: Option<&str>,
     sleep: &dyn Fn(Duration),
     progress: &dyn Fn(&str),
 ) -> Result<Built> {
@@ -52,7 +54,7 @@ pub fn build(
         let r = net.send(&request)?;
         let v = r.json(&request.url)?;
         match r.status {
-            200 => return finished(&v, body),
+            200 => return finished(&v, body, rootfs),
             202 => {
                 let hash = text(&v, "request_hash");
                 check_file_name(&hash)?;
@@ -81,7 +83,7 @@ pub fn build(
     ))
 }
 
-fn finished(v: &Value, asked: &Value) -> Result<Built> {
+fn finished(v: &Value, asked: &Value, rootfs: Option<&str>) -> Result<Built> {
     for (theirs, ours) in [
         ("version_number", "version"),
         ("target", "target"),
@@ -113,13 +115,8 @@ fn finished(v: &Value, asked: &Value) -> Result<Built> {
         .iter()
         .filter(|i| i["type"] == "sysupgrade")
         .collect();
-    let squashfs = images.iter().find(|i| i["filesystem"] == "squashfs");
-    let image = squashfs
-        .or(match &images[..] {
-            [only] => Some(only),
-            _ => None,
-        })
-        .ok_or_else(|| Error::failed("the build service made no sysupgrade image"))?;
+    let image = super::for_file_system(&images, rootfs)
+        .map_err(|e| Error::failed(format!("the build service made no fitting image: {e}")))?;
     let (name, folder) = (text(image, "name"), text(v, "bin_dir"));
     check_file_name(&name)?;
     check_file_name(&folder)?;
@@ -161,7 +158,7 @@ mod tests {
         request(version, "mediatek/filogic", "acme_one", &changes)
     }
     fn run(net: &FakeFetch) -> Result<Built> {
-        build(net, &order(), &|_| (), &|_| ())
+        build(net, &order(), Some("squashfs"), &|_| (), &|_| ())
     }
 
     #[test]
@@ -196,6 +193,8 @@ mod tests {
         other_model["id"] = json!("acme_two");
         let mut no_image = sample_answer("25.12.6", &sha, &["tcpdump"]);
         no_image["images"] = json!([]);
+        let mut ext4_only = sample_answer("25.12.6", &sha, &["tcpdump"]);
+        ext4_only["images"][1]["filesystem"] = json!("ext4");
         let mut climbs = sample_answer("25.12.6", &sha, &["tcpdump"]);
         climbs["bin_dir"] = json!("../x");
         for (status, answer, why) in [
@@ -212,6 +211,7 @@ mod tests {
                 "no checksum",
             ),
             (200, no_image, "no sysupgrade image"),
+            (200, ext4_only, "runs from squashfs"),
             (200, climbs, "not a plain file name"),
             (
                 400,

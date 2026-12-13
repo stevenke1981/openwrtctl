@@ -357,6 +357,16 @@ fn failures_after_the_start_are_reported() {
 }
 
 #[test]
+fn an_image_for_another_file_system_is_never_chosen() {
+    let mut w = World::default();
+    w.board["rootfs_type"] = json!("ext4");
+    w.run().refused("runs from ext4");
+    let mut w = World::default();
+    w.board["rootfs_type"] = json!("squashfs");
+    assert!(w.run().result.is_ok());
+}
+
+#[test]
 fn a_connection_that_never_reached_the_router_installed_nothing() {
     let r = World {
         flash: Flash::NotSent,

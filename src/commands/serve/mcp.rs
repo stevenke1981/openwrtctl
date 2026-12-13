@@ -3,12 +3,15 @@
 //! The tools are not written out: [`tools`] reads the command line definition (clap), so a
 //! command has one definition for the command line and for its tool. Every call runs on a
 //! connection that refuses writes, whatever the command does.
+mod input;
 mod protocol;
 mod scrub;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_safety;
+#[cfg(test)]
+mod tests_serve;
 #[cfg(test)]
 mod tests_tools;
 mod tools;
@@ -46,7 +49,8 @@ fn serve_stdio(ctx: &Ctx) -> Result<()> {
              for MCP clients, see docs/mcp.md."
         );
     }
-    let stdin = std::io::stdin().lock();
+    // Read on a thread of its own, which needs an input it can take along.
+    let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout().lock();
     server.serve(stdin, stdout)?;
     Ok(())

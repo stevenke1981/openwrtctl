@@ -86,7 +86,9 @@ mod testenv {
         };
         let found = candidates.iter().map(std::path::PathBuf::from).find(works);
         if found.is_none() {
-            assert!(cfg!(windows), "there is no sh");
+            if !cfg!(windows) {
+                panic!("there is no sh");
+            }
             eprintln!("skipped: Git Bash is not installed");
         }
         found

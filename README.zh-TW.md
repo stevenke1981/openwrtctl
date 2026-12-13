@@ -171,8 +171,12 @@ Wi-Fi 金鑰、密碼與其他機密不會出現在任何結果中。Claude Code
 - 主機名稱、SSID、裝置名稱與日誌內容來自外部，顯示到終端機前都會先跳脫。
 - 設定變更後會讀回確認。
 - 讀不到的部分會標示為無法讀取並附上原因，絕不當成正常，也不會遮蔽報告的其他部分。
-- 沒有遙測。openwrtctl 只連到你設定的路由器；`upgrade` 與版本檢查會連到 `downloads.openwrt.org`；
-  若你要求，才會連到你的 webhook。
+- 備份、還原與韌體升級會等到設定變更確認或復原之後才執行，否則會把沒人確認過的設定存起來或寫進快閃記憶體。
+- 移除連線所依賴的套件或停止這類服務（Wi-Fi、DHCP、網路驅動程式、SSH 或網頁伺服器）需要加上 `--force`；
+  路由器少了就無法開機的套件則一律不會移除。
+- 沒有遙測。openwrtctl 只連到你設定的路由器；`upgrade` 與版本檢查會連到 `downloads.openwrt.org`
+  （MCP 伺服器的 `upgrade_check`、`audit` 與 `alert` 工具也是）；只有 `upgrade install --with-packages`
+  會連到 `sysupgrade.openwrt.org`，並送出型號、版本，以及你新增與移除的套件名稱；若你要求，才會連到你的 webhook。
 
 ## 結束碼
 

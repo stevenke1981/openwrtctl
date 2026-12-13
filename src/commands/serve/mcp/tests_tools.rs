@@ -47,6 +47,7 @@ const PROBE: Spec = Spec {
     path: &["probe"],
     fixed: &[],
     deny: &["only_short"],
+    open_world: false,
 };
 
 fn probe_root() -> Command {
@@ -203,6 +204,7 @@ fn seconds_that_are_waited_for_are_capped() {
         path: &["waiter"],
         fixed: &[],
         deny: &[],
+        open_world: false,
     };
     let mut root = Command::new("openwrtctl").subcommand(Waiter::command());
     root.build();
@@ -256,6 +258,7 @@ fn what_could_write_reveal_or_never_end_is_never_offered() {
         path: &["risky"],
         fixed: &[],
         deny: &[],
+        open_world: false,
     };
     let mut root = Command::new("openwrtctl").subcommand(Risky::command());
     root.build();
@@ -294,6 +297,17 @@ fn the_tool_table_matches_the_commands() {
         argv,
         ["openwrtctl", "--no-input", "--json", "alert", "--no-update"]
     );
+}
+
+#[test]
+fn tools_that_ask_openwrt_org_say_so() {
+    for t in tools() {
+        let def = t.definition();
+        let online = ["upgrade_check", "audit", "alert"].contains(&t.name);
+        assert_eq!(def["annotations"]["openWorldHint"], online, "{}", t.name);
+    }
+    let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
+    assert!(names.contains(&"upgrade_check") && names.contains(&"audit"));
 }
 
 #[test]

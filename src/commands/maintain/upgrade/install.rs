@@ -51,7 +51,7 @@ pub fn run(ctx: &Ctx, env: &Env, args: &InstallArgs) -> Result<Outcome> {
                 with_packages: false,
             }
         }
-        None => match load(env, args, &board, &releases, &changes)? {
+        None => match load(router, env, args, &board, &releases, &changes)? {
             Loaded::Image(c) => *c,
             Loaded::Nothing(outcome) => return Ok(outcome),
         },
@@ -141,6 +141,7 @@ enum Loaded {
 
 /// Finds and downloads the image when no file was given.
 fn load(
+    router: &dyn crate::router::Router,
     env: &Env,
     args: &InstallArgs,
     board: &Board,
@@ -163,7 +164,9 @@ fn load(
             format!("OpenWrt {version} is the newest release and already installed.\n"),
         )));
     }
-    let official = Profiles::load(net, version, &board.target)?.sysupgrade(&board.board_name)?;
+    let rootfs = super::rootfs(router);
+    let official = Profiles::load(net, version, &board.target)?
+        .sysupgrade(&board.board_name, rootfs.as_deref())?;
     let (data, origin) = if args.with_packages {
         let changes = changes
             .as_ref()
@@ -186,7 +189,7 @@ fn load(
         }
         progress(&format!("Sending to {what}"));
         let sleep = |t: Duration| env.clock.sleep(t);
-        let built = asu::build(net, &body, &sleep, &|t| progress(t))?;
+        let built = asu::build(net, &body, rootfs.as_deref(), &sleep, &|t| progress(t))?;
         let data = fetch(env, &built.url, &built.sha256, built.size)?;
         (data, built.url)
     } else {
