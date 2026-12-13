@@ -82,14 +82,20 @@ Needs `uhttpd-mod-ubus` and `rpcd`, which come with LuCI.
   `OPENWRTCTL_PASSWORD`, a question in the terminal. The command runs without a shell, has 60
   seconds, and its first line counts. The password is never written to a file. A rejected password is
   tried once.
-- **Certificate.** Routers use self-signed certificates. With `verify = false` the first one is
-  remembered before any password is sent, and only that one is accepted from then on. Its SHA-256 is
-  printed, so you can compare it. `openwrtctl trust --reset` accepts a new one.
+- **Certificate.** Routers use self-signed certificates. With `verify = false`, `setup` and
+  `openwrtctl trust` show the SHA-256 of the certificate and remember it after you confirm, before
+  any password is sent; only that one is accepted from then on. In a terminal, another command
+  remembers a first certificate by itself and prints its SHA-256. Without a terminal, with
+  `--no-input` and in `mcp` it never does: run `trust` first. `openwrtctl trust --reset` accepts a
+  new one.
 - `http://` addresses work with a warning: everybody on the way can read the password.
 - Redirects and proxies are not used.
 
 What SSH can do and HTTP cannot:
 
+- **Change settings.** Changes are applied by a program on the router that gets the new settings on
+  its standard input and undoes them unless they are confirmed; the HTTP API cannot give a program
+  input. Over HTTP every command that would change something stops before it sends anything.
 - Run programs, unless the rpcd rules of the user allow it (`file exec`, package `rpcd-mod-file`).
   Even then there is no standard input, output ends at 256 KiB and must be text.
 - Send requests over 64 KiB or wait longer than uhttpd's `script_timeout` (60 seconds).

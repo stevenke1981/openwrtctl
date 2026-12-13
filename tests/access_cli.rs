@@ -160,12 +160,26 @@ fn setup_over_http_keeps_the_password_out_of_the_files() {
     let server = Server::new(Some(&id));
     ssh.write("config.toml", "# mine\n[alert]\nmax_celsius = 70\n");
     let port = server.port.to_string();
-    let setup = ["setup", "127.0.0.1", "--http", "--port", &port, "--env"];
+    let setup = [
+        "setup",
+        "127.0.0.1",
+        "--http",
+        "--port",
+        &port,
+        "--env",
+        "--yes",
+    ];
+
+    // Without a terminal and without --yes nobody can check the certificate.
+    let ran = run_with(&ssh, Some(PASSWORD), &setup[..setup.len() - 1]);
+    assert_eq!(ran.exit, 3, "{}", ran.err);
+    assert!(ran.err.contains(&id.fingerprint), "{}", ran.err);
+    assert_eq!(server.requests(), 0);
+    assert!(!ssh.path("state/certificates.json").exists());
 
     let ran = run_with(&ssh, Some("wrong-hunter33"), &setup);
     assert_eq!(ran.exit, 4, "{}", ran.err);
     assert_eq!(server.calls(), ["session login"]);
-    assert!(ran.err.contains(&id.fingerprint), "{}", ran.err);
     assert!(!ssh.read("config.toml").contains("[http]"));
 
     let ran = run_with(&ssh, Some(PASSWORD), &setup);
@@ -196,6 +210,24 @@ fn setup_over_http_keeps_the_password_out_of_the_files() {
         ran.err
     );
     assert_eq!(run_with(&ssh, Some(PASSWORD), &["whoami"]).exit, 0);
+}
+
+#[test]
+fn without_a_terminal_no_first_certificate_is_learned() {
+    let ssh = FakeSsh::new("");
+    let server = Server::new(Some(&Identity::new()));
+    let url = server.url();
+    ssh.write(
+        "config.toml",
+        &format!("[router]\ntransport = 'http'\n[http]\nurl = '{url}'\n"),
+    );
+    for args in [&["whoami"][..], &["--json", "doctor"]] {
+        let ran = run_with(&ssh, Some(PASSWORD), args);
+        assert!(ran.err.contains("openwrtctl trust") || ran.out.contains("openwrtctl trust"));
+        assert_ne!(ran.exit, 0);
+    }
+    assert_eq!(server.requests(), 0);
+    assert!(!ssh.path("state/certificates.json").exists());
 }
 
 #[test]
@@ -236,6 +268,22 @@ fn doctor_reports_without_a_second_sign_in() {
     assert_eq!(status("sign_in"), "fail");
     assert_eq!(status("settings"), "skip");
     assert_eq!(ssh.connections().len(), 1);
+}
+
+#[test]
+fn errors_of_the_mcp_server_stay_off_its_protocol_channel() {
+    let ssh = FakeSsh::new("");
+    ssh.write(
+        "config.toml",
+        "[http]\npassword_command = ['pass', 'token-x9'\n",
+    );
+    let ran = run(&ssh, &["--json", "mcp"]);
+    assert_eq!(ran.exit, 2);
+    assert_eq!(ran.out, "", "stdout belongs to the protocol");
+    assert!(ran.err.contains("line 2"), "{}", ran.err);
+    assert!(!ran.err.contains("token-x9"), "{}", ran.err);
+    let ran = run(&ssh, &["--json", "whoami"]);
+    assert_eq!(ran.json()["error"]["exit_code"], 2);
 }
 
 #[test]

@@ -36,7 +36,7 @@ impl Case {
         let mut config = Config::default();
         config.http.url = self.server.url();
         change(&mut config);
-        HttpRouter::with_password(&config, Secret::new(password), Some(self.pins()))
+        HttpRouter::with_password(&config, Secret::new(password), Some(self.pins())).learning(true)
     }
 }
 
@@ -118,6 +118,41 @@ fn an_unreadable_pin_file_stops_everything() {
     std::fs::write(case.pins().file(), "{").unwrap();
     assert!(board(&case.router()).is_err());
     assert_eq!(case.server.requests(), 0);
+}
+
+#[test]
+fn nobody_watching_means_no_first_certificate() {
+    let case = Case::new();
+    let mut config = Config::default();
+    config.http.url = case.server.url();
+    let router = HttpRouter::with_password(&config, Secret::new(PASSWORD), Some(case.pins()));
+    let e = board(&router).unwrap_err();
+    assert_eq!(e.exit_code(), 3, "{e}");
+    assert_eq!(case.server.requests(), 0);
+    assert!(!case.pins().file().exists());
+}
+
+#[test]
+fn a_program_with_input_is_never_sent_over_http() {
+    let case = Case::new();
+    let router = case.router();
+    board(&router).unwrap();
+    let before = case.server.requests();
+    let e = router.exec(&Exec::write(["sh"]).stdin("x")).unwrap_err();
+    assert!(matches!(e, Error::NotSent(_)), "{e:?}");
+    assert!(e.to_string().contains("only be changed over SSH"), "{e}");
+    assert_eq!(case.server.requests(), before);
+}
+
+#[test]
+fn a_closed_port_is_not_sent() {
+    let case = Case::new();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ubus", free.local_addr().unwrap());
+    drop(free);
+    let router = case.router_with(PASSWORD, |c| c.http.url = url);
+    let e = router.call(&Call::write("system", "reboot")).unwrap_err();
+    assert!(matches!(e, Error::NotSent(_)), "{e:?}");
 }
 
 #[test]
@@ -252,10 +287,6 @@ fn programs_run_through_rpcd() {
     let e = run(&["forbidden"]).unwrap_err();
     assert!(matches!(e, Error::Ubus { code: 6, .. }));
     assert!(e.to_string().contains("ssh transport"), "{e}");
-    let before = case.server.requests();
-    let e = router.exec(&Exec::write(["sh"]).stdin("x")).unwrap_err();
-    assert!(e.to_string().contains("needs input"), "{e}");
-    assert_eq!(case.server.requests(), before);
 }
 
 #[test]

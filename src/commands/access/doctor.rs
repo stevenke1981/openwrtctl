@@ -59,7 +59,9 @@ impl Report {
     }
 }
 
-const AFTER_SIGN_IN: &[&str] = &["openwrt", "settings", "programs", "objects", "clock"];
+const AFTER_SIGN_IN: &[&str] = &[
+    "openwrt", "settings", "changes", "programs", "objects", "clock",
+];
 /// Objects that some commands need, and the package they come with.
 const OBJECTS: &[(&str, &str, &str)] = &[
     ("rc", "rpcd", "services"),
@@ -72,7 +74,11 @@ const MAX_CLOCK_DIFFERENCE: u64 = 120;
 pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
     let mut report = Report::default();
     if local(ctx, &mut report)? {
-        remote(ctx.router.as_ref(), &mut report);
+        remote(
+            ctx.router.as_ref(),
+            ctx.config.router.transport,
+            &mut report,
+        );
     } else {
         report.skip(&["identity", "sign_in"], "the router cannot be reached");
         report.skip(AFTER_SIGN_IN, "not signed in");
@@ -184,7 +190,7 @@ fn local(ctx: &Ctx, report: &mut Report) -> Result<bool> {
 }
 
 /// The only sign-in is the first call; when it fails, nothing else is sent.
-fn remote(router: &dyn Router, report: &mut Report) {
+fn remote(router: &dyn Router, transport: Transport, report: &mut Report) {
     let board = Board::load(router);
     let signed_in = |report: &mut Report| {
         report.pass("identity", "the known host key or certificate");
@@ -205,7 +211,9 @@ fn remote(router: &dyn Router, report: &mut Report) {
                     report.fail("identity", e, "openwrtctl trust --reset, if you know why");
                     report.skip(&["sign_in"], "the identity is in doubt");
                 }
-                Error::NeedInput { missing, .. } if missing == &["host_key"] => {
+                Error::NeedInput { missing, .. }
+                    if missing == &["host_key"] || missing == &["certificate"] =>
+                {
                     report.fail("identity", e, "openwrtctl trust");
                     report.skip(&["sign_in"], "the identity is not known yet");
                 }
@@ -223,6 +231,7 @@ fn remote(router: &dyn Router, report: &mut Report) {
         }
     }
     settings(router, report);
+    changes(transport, report);
     programs(router, report);
     objects(router, report);
     clock(router, report);
@@ -256,9 +265,23 @@ fn settings(router: &dyn Router, report: &mut Report) {
     }
 }
 
+/// Changes go through a program that gets the new settings on its input, which the HTTP API
+/// cannot give it.
+fn changes(transport: Transport, report: &mut Report) {
+    match transport {
+        Transport::Ssh => report.pass("changes", "possible, with automatic rollback"),
+        Transport::Http => report.add(
+            "changes",
+            Status::Warn,
+            "settings cannot be changed over HTTP, only read",
+            "to change settings, use SSH: openwrtctl setup HOST",
+        ),
+    }
+}
+
 fn programs(router: &dyn Router, report: &mut Report) {
     match router.exec(&Exec::read(["true"])) {
-        Ok(out) if out.exit == 0 => report.pass("programs", "can be run"),
+        Ok(out) if out.exit == 0 => report.pass("programs", "can be run, without input"),
         Ok(out) => report.add(
             "programs",
             Status::Warn,
@@ -340,7 +363,7 @@ mod tests {
 
     fn check(router: &FakeRouter) -> Vec<(&'static str, Status)> {
         let mut report = Report::default();
-        remote(router, &mut report);
+        remote(router, Transport::Ssh, &mut report);
         report.0.iter().map(|c| (c.name, c.status)).collect()
     }
 
@@ -378,6 +401,26 @@ mod tests {
         assert_eq!(status("objects"), Status::Warn);
         assert_eq!(status("clock"), Status::Skip);
         assert_eq!(check(&board("23.05.5"))[2], ("openwrt", Status::Warn));
+    }
+
+    #[test]
+    fn over_http_changes_are_not_offered() {
+        let mut report = Report::default();
+        remote(&board("24.10.2"), Transport::Http, &mut report);
+        let changes = report.0.iter().find(|c| c.name == "changes").unwrap();
+        assert_eq!(changes.status, Status::Warn);
+        assert!(changes.next.as_ref().unwrap().contains("SSH"));
+        let text = outcome(&report).text;
+        assert!(!text.contains("possible"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_certificate_is_an_identity_problem() {
+        let router = FakeRouter::new()
+            .handle(|_| Some(Err(Error::need("not trusted yet", &["certificate"]))));
+        let checks = check(&router);
+        assert_eq!(checks[0], ("identity", Status::Fail));
+        assert_eq!(checks[1], ("sign_in", Status::Skip));
     }
 
     #[test]

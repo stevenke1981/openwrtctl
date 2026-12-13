@@ -8,6 +8,7 @@ use crate::outcome::{Outcome, safe};
 use crate::router::http::{HttpRouter, host_port, url};
 use crate::router::ssh::SshRouter;
 use crate::router::ssh_target::{Destination, check_host, ssh_program};
+use crate::router::tls::Pins;
 use crate::router::{Router, SessionInfo};
 use crate::secret::Secret;
 use serde_json::json;
@@ -47,7 +48,12 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     let (session, board) = match new.router.transport {
         Transport::Ssh => over_ssh(ctx, &new)?,
         Transport::Http => {
-            let host = host_port(&url(&new)?);
+            let address = url(&new)?;
+            // The certificate is shown and confirmed like an SSH host key, before any password.
+            if address.scheme() == "https" && !new.http.verify {
+                trust::http(ctx, &new, false, &Pins::standard()?)?;
+            }
+            let host = host_port(&address);
             let credentials = Credentials::new(&new, &host, ctx.no_input);
             if args.keyring {
                 let password = match from_env()? {

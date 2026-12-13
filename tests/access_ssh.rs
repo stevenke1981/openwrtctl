@@ -109,11 +109,29 @@ fn failures_of_ssh_itself() {
 }
 
 #[test]
+fn not_sent_only_when_the_connection_never_came_up() {
+    let refused = "say 255\nssh: connect to host 192.0.2.1 port 22: Connection refused\r\n";
+    let ssh = FakeSsh::new(refused);
+    let e = ssh.router(|_| {}).exec(&Exec::write(["x"])).unwrap_err();
+    assert!(matches!(e, Error::NotSent(_)), "{e:?}");
+    // Broke after the command had started, or with no message that proves anything.
+    for mode in [
+        "die",
+        "say 255\nConnection to 192.0.2.1 closed by remote host.\r\n",
+    ] {
+        ssh.mode(mode);
+        let e = ssh.router(|_| {}).exec(&Exec::write(["x"])).unwrap_err();
+        assert!(matches!(e, Error::Unreachable(_)), "{mode}: {e:?}");
+    }
+}
+
+#[test]
 fn a_missing_ssh_program_is_explained() {
     let ssh = FakeSsh::new("");
     std::fs::remove_file(ssh.ssh()).unwrap();
     let e = ssh.router(|_| {}).exec(&Exec::read(["x"])).unwrap_err();
     assert!(e.to_string().contains("OPENWRTCTL_SSH"), "{e}");
+    assert!(matches!(e, Error::NotSent(_)), "{e:?}");
 }
 
 #[test]

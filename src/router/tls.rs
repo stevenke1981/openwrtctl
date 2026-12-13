@@ -177,7 +177,7 @@ impl ServerCertVerifier for PinVerifier {
 /// Does one handshake, sends nothing else, and returns the certificate's fingerprint.
 pub fn learn(host: &str, port: u16, timeout: Duration) -> Result<String> {
     let unreachable = |e: &dyn std::fmt::Display| {
-        Error::Unreachable(format!("no TLS connection to {host} port {port}: {e}"))
+        Error::NotSent(format!("no TLS connection to {host} port {port}: {e}"))
     };
     let verifier = PinVerifier::new(None);
     let name = ServerName::try_from(host.to_string())
@@ -200,9 +200,8 @@ pub fn learn(host: &str, port: u16, timeout: Duration) -> Result<String> {
 
 /// Tries every address of a host.
 pub fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
-    let failed = |e: std::io::Error| {
-        Error::Unreachable(format!("{host} port {port} cannot be reached: {e}"))
-    };
+    let failed =
+        |e: std::io::Error| Error::NotSent(format!("{host} port {port} cannot be reached: {e}"));
     let mut last = std::io::Error::other("the name has no address");
     for address in (host, port).to_socket_addrs().map_err(failed)? {
         match TcpStream::connect_timeout(&address, timeout) {

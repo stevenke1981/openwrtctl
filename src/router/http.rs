@@ -30,6 +30,9 @@ pub struct HttpRouter {
     config: Config,
     password: PasswordSource,
     pins: Option<Pins>,
+    /// Whether a first certificate may be trusted without `trust` or `setup`. Never where nobody
+    /// watches (`--no-input`, `mcp`): a certificate learned there was checked by nobody.
+    learn: bool,
     state: Mutex<State>,
 }
 
@@ -68,9 +71,10 @@ impl HttpRouter {
             let host = host_port(&url(&source)?);
             Credentials::new(&source, &host, no_input).password()
         });
-        Ok(Self::build(config, password, None))
+        Ok(Self::build(config, password, None).learning(!no_input))
     }
     /// With a password that is already known and, for tests, another file for the certificates.
+    /// It does not learn a first certificate unless `learning` says so.
     pub fn with_password(config: &Config, password: Secret, pins: Option<Pins>) -> Self {
         Self::build(config, Box::new(move || Ok(password.clone())), pins)
     }
@@ -79,8 +83,13 @@ impl HttpRouter {
             config: config.clone(),
             password,
             pins,
+            learn: false,
             state: Mutex::default(),
         }
+    }
+    pub fn learning(mut self, learn: bool) -> Self {
+        self.learn = learn;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -122,6 +131,15 @@ impl HttpRouter {
             let host = host_port(url);
             let pin = match pins.get(&host)? {
                 Some(p) => p,
+                None if !self.learn => {
+                    return Err(Error::need(
+                        format!(
+                            "the certificate of {host} is not trusted yet and nobody can check it \
+                             here: run `openwrtctl trust` or `openwrtctl setup` in a terminal first"
+                        ),
+                        &["certificate"],
+                    ));
+                }
                 None => {
                     let (name, port) = address(url);
                     let learned = tls::learn(&name, port, self.connect_timeout())?;
@@ -186,7 +204,10 @@ impl HttpRouter {
                          http.verify = false to trust this one certificate"
                     ));
                 }
-                let maybe = if e.is_connect() { "" } else { maybe };
+                // No byte of a request is written before the connection is up.
+                if e.is_connect() {
+                    return Error::NotSent(format!("{host} cannot be reached: {text}"));
+                }
                 Error::Unreachable(format!("{host} did not answer: {text}{maybe}"))
             })?;
         let status = response.status();
@@ -441,9 +462,12 @@ impl Router for HttpRouter {
         let Some((program, args)) = exec.argv.split_first().filter(|(p, _)| !p.is_empty()) else {
             return Err(Error::Usage("no program to run on the router".into()));
         };
+        // Nothing was sent: the settings are not touched, and callers must not wait for a
+        // rollback.
         if !exec.stdin.is_empty() {
-            return Err(Error::failed(format!(
-                "{program} needs input, which the HTTP API cannot pass on: use the ssh transport"
+            return Err(Error::NotSent(format!(
+                "{program} was not started: over HTTP a program gets no input, so settings can \
+                 only be changed over SSH (openwrtctl setup HOST)"
             )));
         }
         if exec.argv.iter().any(|a| a.contains('\0')) {

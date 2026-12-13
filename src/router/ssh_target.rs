@@ -78,7 +78,7 @@ impl Destination {
     }
 
     pub fn cannot_start(&self, e: &std::io::Error) -> Error {
-        Error::failed(format!(
+        Error::NotSent(format!(
             "cannot start {}: {e}. Install the OpenSSH client or set OPENWRTCTL_SSH",
             self.program.display()
         ))

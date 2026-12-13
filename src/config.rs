@@ -181,7 +181,7 @@ pub fn parse_network(text: &str) -> Result<IpNet> {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|e| Error::Usage(format!("invalid configuration: {e}")))
+        toml::from_str(text).map_err(|e| parse_error(text, &e))
     }
     /// Reads `path`, `$OPENWRTCTL_CONFIG` or the default file. Only the default one may be missing.
     pub fn load(path: Option<&Path>) -> Result<Self> {
@@ -213,6 +213,42 @@ impl Config {
         };
         Ok(Config { file, ..config })
     }
+}
+
+/// Where and what, but never the text there: the line can hold a secret (`password_command`).
+/// toml's own message shows the line, and for a wrong type also the value.
+pub fn parse_error(text: &str, e: &toml::de::Error) -> Error {
+    let message = e.message();
+    let what = if message.starts_with("unknown field") {
+        "unknown key"
+    } else if message.starts_with("invalid type") || message.starts_with("invalid value") {
+        "value of the wrong kind"
+    } else if message.starts_with("unknown variant") {
+        "value that is not one of the allowed ones"
+    } else if message.contains("duplicate") {
+        "key given twice"
+    } else {
+        "invalid TOML"
+    };
+    let Some(span) = e.span().filter(|s| s.start <= text.len()) else {
+        return Error::Usage(format!("invalid configuration: {what}"));
+    };
+    let start = text[..span.start].rfind('\n').map_or(0, |n| n + 1);
+    let line_number = text[..span.start].matches('\n').count() + 1;
+    let column = text[start..span.start].chars().count() + 1;
+    let line = text[start..].lines().next().unwrap_or_default();
+    let bare = |k: &str| {
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    let key = match line.split_once('=') {
+        Some((k, _)) if bare(k.trim()) => format!(" ({})", k.trim()),
+        _ => String::new(),
+    };
+    Error::Usage(format!(
+        "invalid configuration: {what}{key} at line {line_number}, column {column}"
+    ))
 }
 
 /// `~/` at the start of a path is the home folder.
@@ -293,6 +329,25 @@ mod tests {
         let e = Config::parse("[router]\nhots = 'x'").unwrap_err();
         assert_eq!(e.exit_code(), 2);
         assert!(e.to_string().contains("hots"), "{e}");
+    }
+
+    #[test]
+    fn a_broken_line_is_located_but_not_shown() {
+        for (text, key) in [
+            ("[http]\nverify = 'hunter22'\n", "(verify) at line 2"),
+            (
+                "[http]\nusername = 'root'\npassword_command = ['x', 'hunter22'\n",
+                "at line 3",
+            ),
+            ("[http]\nsource = 'hunter22'\n", "(source) at line 2"),
+            ("[http]\nhunter22 = 1\n", "unknown key (hunter22)"),
+            ("x = \"hunter22\n", "line 1"),
+        ] {
+            let e = Config::parse(text).unwrap_err().to_string();
+            assert!(e.contains(key), "{e}");
+            let shown = e.replace("(hunter22)", "");
+            assert!(!shown.contains("hunter22") && !shown.contains('\n'), "{e}");
+        }
     }
 
     #[test]

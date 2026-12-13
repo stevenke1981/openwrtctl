@@ -65,7 +65,7 @@ pub fn update(
 ) -> Result<(String, bool)> {
     let parse = |t: &str| {
         t.parse::<Table>()
-            .map_err(|e| Error::Usage(format!("invalid configuration: {e}")))
+            .map_err(|e| crate::config::parse_error(t, &e))
     };
     let mut expected = parse(text)?;
     let before = table(old)?;

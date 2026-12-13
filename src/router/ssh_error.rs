@@ -46,18 +46,39 @@ pub fn explain(host: &str, text: &str, status: Option<i32>) -> Error {
         || has("command-line line")
         || has("command-line: line")
     {
-        return Error::failed(format!("ssh rejects its configuration: {}", summary(text)));
+        // `ssh` stops while reading its configuration, before it connects.
+        return Error::NotSent(format!(
+            "ssh rejects its configuration, nothing was sent: {}",
+            summary(text)
+        ));
     }
+    let reason = match summary(text) {
+        s if s.is_empty() => format!("{host} cannot be reached over SSH"),
+        s => format!("{host} cannot be reached over SSH: {s}"),
+    };
     match status {
-        Some(255) | None => Error::Unreachable(match summary(text) {
-            s if s.is_empty() => format!("{host} cannot be reached over SSH"),
-            s => format!("{host} cannot be reached over SSH: {s}"),
-        }),
+        Some(255) if before_sign_in(text) => Error::NotSent(format!("{reason}. Nothing was sent")),
+        Some(255) | None => Error::Unreachable(reason),
         Some(status) => Error::failed(format!(
             "signed in to {host}, but its shell did not run the command (status {status}): {}",
             summary(text)
         )),
     }
+}
+
+/// Messages that `ssh` prints only when it never got as far as signing in, so that no command
+/// can have been started. A shared connection that failed is never such a case: its master may
+/// have had the command already.
+fn before_sign_in(text: &str) -> bool {
+    const EARLY: &[&str] = &[
+        "Could not resolve hostname",
+        ": connect to host ",
+        "kex_exchange_identification:",
+        "banner exchange:",
+        "Unable to negotiate with",
+    ];
+    let shared = text.contains("mux_client") || text.contains("master");
+    !shared && EARLY.iter().any(|m| text.contains(m))
 }
 
 /// The last messages in one line, without banners and warnings.
@@ -125,7 +146,7 @@ Host key verification failed.\r\n";
             (
                 "/home/x/.ssh/config: line 1: Bad configuration option: foo",
                 255,
-                1,
+                6,
             ),
             ("This account is currently not available.", 1, 1),
         ] {
@@ -134,5 +155,47 @@ Host key verification failed.\r\n";
         }
         let e = explain("192.0.2.1", CHANGED, Some(255)).to_string();
         assert!(e.contains("SHA256:abcDEF. Nothing"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod not_sent {
+    use super::*;
+
+    fn kind(text: &str, status: Option<i32>) -> &'static str {
+        match explain("192.0.2.1", text, status) {
+            Error::NotSent(_) => "not sent",
+            Error::Unreachable(_) => "unreachable",
+            _ => "other",
+        }
+    }
+
+    #[test]
+    fn only_failures_before_the_sign_in_prove_that_nothing_ran() {
+        for text in [
+            "ssh: Could not resolve hostname x: Name or service not known",
+            "ssh: connect to host 192.0.2.1 port 22: Connection refused",
+            "ssh: connect to host 192.0.2.1 port 22: Connection timed out",
+            "kex_exchange_identification: read: Connection reset by peer",
+            "banner exchange: Connection to 192.0.2.1 port 22: Connection refused",
+            "Unable to negotiate with 192.0.2.1 port 22: no matching host key type found",
+            "/home/x/.ssh/config: line 1: Bad configuration option: foo",
+        ] {
+            assert_eq!(kind(text, Some(255)), "not sent", "{text}");
+        }
+        for text in [
+            "",
+            "client_loop: send disconnect: Broken pipe",
+            "Timeout, server 192.0.2.1 not responding.",
+            "Connection to 192.0.2.1 closed by remote host.",
+            "mux_client_request_session: read from master failed: Broken pipe\nssh: connect to host 192.0.2.1 port 22: Connection refused",
+        ] {
+            assert_eq!(kind(text, Some(255)), "unreachable", "{text}");
+        }
+        // Killed while it waited: it may have got further than its messages tell.
+        assert_eq!(
+            kind("ssh: connect to host x port 22: Connection refused", None),
+            "unreachable"
+        );
     }
 }
