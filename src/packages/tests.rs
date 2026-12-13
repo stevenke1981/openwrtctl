@@ -55,7 +55,7 @@ fn changes_with_apk() {
         .prints(&["sh"], "/usr/bin/apk\n")
         .prints(&["cat", "/rom/etc/apk/world"], "base-files\nluci\nppp\n")
         .prints(&["cat", "/etc/apk/world"], "base-files\ntcpdump\n")
-        .prints(&["apk", "query"], r#"[{"name": "luci"}]"#);
+        .prints(&["apk", "--no-network", "query"], r#"[{"name": "luci"}]"#);
     let c = changes(&r).unwrap();
     assert_eq!(c.added, ["tcpdump"]);
     assert_eq!(c.removed, ["ppp"], "luci is still there as a dependency");
@@ -99,7 +99,7 @@ fn opkg_plan_follows_dependencies() {
 fn apk_upgrades_show_both_versions() {
     let r = FakeRouter::new()
         .prints(
-            &["apk", "query"],
+            &["apk", "--no-network", "query"],
             r#"[{"name": "curl", "version": "8.1"}, {"name": "a", "version": "1"}]"#,
         )
         .handle_exec(|e| {
@@ -114,4 +114,57 @@ fn apk_upgrades_show_both_versions() {
     assert_eq!(u.len(), 1);
     assert_eq!(u[0].version, "8.1");
     assert_eq!(u[0].available.as_deref(), Some("8.2"));
+}
+
+#[test]
+fn packages_that_cut_connections() {
+    for name in [
+        "wpad-basic-mbedtls",
+        "wpad-openssl",
+        "hostapd-common",
+        "dnsmasq",
+        "dnsmasq-full",
+        "odhcpd-ipv6only",
+        "kmod-mt7915e",
+        "kmod-ath10k-ct",
+        "kmod-r8169",
+        "kmod-igc",
+        "kmod-dsa-mt7530",
+        "kmod-mac80211",
+        "kmod-usb-net-rndis",
+    ] {
+        assert!(cuts_connection(name).is_some(), "{name}");
+    }
+    for name in [
+        "tcpdump",
+        "kmod-tun",
+        "kmod-usb-storage",
+        "luci",
+        "kmod-fs-ext4",
+    ] {
+        assert!(cuts_connection(name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn a_removal_apk_does_not_describe_is_refused() {
+    for answer in [
+        "",
+        "OK: 20 MiB in 100 packages\n",
+        "(1/1) Removing tcpdump (4.99)\n",
+    ] {
+        let r = FakeRouter::new().prints(&["apk", "del", "--simulate"], answer);
+        let e = Manager::Apk.removal(&r, &["tcpdump".into()]).unwrap_err();
+        assert!(e.to_string().contains("cannot be checked"), "{e}");
+    }
+    let r = FakeRouter::new().prints(
+        &["apk", "del", "--simulate"],
+        "(1/2) Purging tcpdump (4.99)\n(2/2) Purging libpcap1 (1.10)\n",
+    );
+    let gone = Manager::Apk.removal(&r, &["tcpdump".into()]).unwrap();
+    assert_eq!(gone, ["tcpdump", "libpcap1"]);
+    let e = Manager::Apk
+        .removal(&r, &["tcpdump".into(), "curl".into()])
+        .unwrap_err();
+    assert!(e.to_string().contains("curl"), "{e}");
 }

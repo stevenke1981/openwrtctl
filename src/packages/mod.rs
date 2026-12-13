@@ -128,6 +128,81 @@ pub fn essential(name: &str, transport: Transport) -> bool {
         || (transport == Transport::Http && ESSENTIAL_HTTP.contains(&name))
 }
 
+/// Packages whose removal cuts connections to the router or through it, now or at the next
+/// start: Wi-Fi, addresses for the devices, and the drivers of ports and radios.
+const CONNECTING: [(&str, &str); 4] = [
+    ("wpad", "Wi-Fi with a password needs it"),
+    ("hostapd", "Wi-Fi access points need it"),
+    (
+        "dnsmasq",
+        "it gives the devices their addresses (DHCP) and names (DNS)",
+    ),
+    (
+        "odhcpd",
+        "it gives the devices their IPv6 addresses and routes",
+    ),
+];
+/// Kernel modules, after `kmod-`, that drive network ports, switches or radios.
+const NETWORK_MODULES: [&str; 44] = [
+    "8139",
+    "alx",
+    "amd-xgbe",
+    "ath",
+    "atl",
+    "b43",
+    "bnx",
+    "brcm",
+    "carl9170",
+    "cfg80211",
+    "dsa",
+    "e100",
+    "e1000",
+    "fec",
+    "forcedeth",
+    "i40e",
+    "ice",
+    "igb",
+    "igc",
+    "iwlwifi",
+    "ixgb",
+    "mac80211",
+    "macb",
+    "mdio",
+    "mt7",
+    "mt76",
+    "mvneta",
+    "mvpp2",
+    "mwl",
+    "phy",
+    "qca",
+    "r8",
+    "rt2",
+    "rtl8",
+    "rtw8",
+    "sfp",
+    "stmmac",
+    "switch",
+    "tg3",
+    "usb-net",
+    "virtio-net",
+    "vmxnet3",
+    "wil6210",
+    "mlx",
+];
+
+/// Why removing this package can cut connections, if it can. It is not essential: the router
+/// still starts and can be reached some other way.
+pub fn cuts_connection(name: &str) -> Option<&'static str> {
+    if let Some((_, why)) = CONNECTING.iter().find(|(p, _)| name.starts_with(p)) {
+        return Some(why);
+    }
+    let module = name.strip_prefix("kmod-")?;
+    NETWORK_MODULES
+        .iter()
+        .any(|m| module.starts_with(m))
+        .then_some("it can be the driver of a network port, the switch or a radio")
+}
+
 /// Looks up every name given as an argument. Names cannot contain wildcards.
 const OPKG_INFO: &str = r#"for p; do opkg info "$p" || exit 1; done"#;
 /// Dependencies of dependencies; real packages end after three or four.
@@ -157,7 +232,9 @@ impl Manager {
         Ok(router.exec(&exec)?.ok(what)?.text())
     }
     fn query(self, router: &dyn Router, args: &[&str]) -> Result<Vec<(Package, Value)>> {
-        let mut argv = vec!["apk", "query", "--format", "json"];
+        // apk refreshes package lists that are older than --cache-max-age, which downloads and
+        // writes: a question must not.
+        let mut argv = vec!["apk", "--no-network", "query", "--format", "json"];
         argv.extend(args);
         parse::apk_query(&self.read(router, &argv, "apk query")?)
     }
@@ -354,6 +431,12 @@ impl Manager {
         let mut argv = vec!["apk", "del", "--simulate"];
         argv.extend(names.iter().map(String::as_str));
         let gone = parse::apk_purged(&self.read(router, &argv, "apk del --simulate")?);
+        // An answer in another form would let everything through unchecked.
+        if let Some(name) = names.iter().find(|n| !gone.contains(n)) {
+            return Err(Error::failed(format!(
+                "apk del --simulate did not say that it removes {name}, so what else would go cannot be checked; nothing was removed"
+            )));
+        }
         Ok(gone)
     }
 }

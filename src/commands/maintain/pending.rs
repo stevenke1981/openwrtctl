@@ -96,8 +96,9 @@ pub mod fake {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testenv::{executable, shell, unix};
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::Command;
 
     #[test]
@@ -121,32 +122,6 @@ mod tests {
         assert!(refusal(&out(0, "mounted /etc/config/x\n")).is_ok());
     }
 
-    fn shell() -> Option<PathBuf> {
-        let candidates = [
-            "dash",
-            "sh",
-            r"C:\Program Files\Git\usr\bin\dash.exe",
-            r"C:\Program Files\Git\usr\bin\sh.exe",
-        ];
-        candidates.iter().map(PathBuf::from).find(|s| {
-            Command::new(s)
-                .args(["-c", "exit 0"])
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-    }
-
-    /// The path as the shell of Git for Windows writes it.
-    fn unix(path: &Path) -> String {
-        let p = path.to_string_lossy().replace('\\', "/");
-        match p.split_once(":/") {
-            Some((drive, rest)) if drive.len() == 1 => {
-                format!("/{}/{rest}", drive.to_lowercase())
-            }
-            _ => p,
-        }
-    }
-
     struct Root {
         dir: tempfile::TempDir,
         sh: PathBuf,
@@ -161,14 +136,7 @@ mod tests {
             // A lock that is free, or held by somebody else when `held` exists.
             let flock = "[ \"$1\" = -n ] || exit 2\n[ ! -e \"$ROOT/held\" ]\n";
             for (name, text) in [("flock", flock), ("sleep", "")] {
-                let file = dir.path().join("bin").join(name);
-                std::fs::write(&file, format!("#!/bin/sh\n{text}")).unwrap();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = std::fs::Permissions::from_mode(0o755);
-                    std::fs::set_permissions(&file, mode).unwrap();
-                }
+                executable(&dir.path().join("bin").join(name), text);
             }
             Root { dir, sh }
         }
@@ -209,13 +177,7 @@ mod tests {
 
     #[test]
     fn the_script_finds_an_unfinished_change_and_runs_nothing_then() {
-        let Some(sh) = shell() else {
-            if cfg!(windows) {
-                eprintln!("skipped: Git Bash is not installed");
-                return;
-            }
-            panic!("there is no sh");
-        };
+        let Some(sh) = shell() else { return };
         let r = Root::new(sh);
         let root = unix(r.dir.path());
         let touch = ["locked", "sh", "-c", "echo x > \"$ROOT/ran\""];

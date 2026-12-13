@@ -1,5 +1,5 @@
 use super::Env;
-use super::wait::Clock;
+use super::wait::{Clock, lost};
 use crate::config::Transport;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
@@ -77,9 +77,18 @@ fn run_with(ctx: &Ctx, args: &Args, env: &Env) -> Result<Outcome> {
     }
 }
 
-/// One line per service: name, then 1 or 0 for starting at boot. Scripts that do not know the
-/// question `running` would print their usage or worse, so it is not asked.
-const LIST: &str = r#"for s in /etc/init.d/*; do [ -x "$s" ] || continue; e=0; "$s" enabled >/dev/null 2>&1 && e=1; echo "${s##*/} $e"; done"#;
+/// One line per service: name, then 1 or 0 for starting at boot. No script is run: one that is
+/// not written for rc.common can take any argument for `start`. A service starts at boot when
+/// /etc/rc.d has its link `S` + priority + name, which is also what `enabled` looks at.
+const LIST: &str = r#"for s in /etc/init.d/*; do
+	[ -f "$s" ] && [ -x "$s" ] || continue
+	n=${s##*/}
+	e=0
+	for l in /etc/rc.d/S[0-9][0-9]"$n" /etc/rc.d/S[0-9][0-9][0-9]"$n"; do
+		[ -L "$l" ] || [ -e "$l" ] && e=1
+	done
+	echo "$n $e"
+done"#;
 
 /// All services, and whether rpcd can control them.
 fn list(ctx: &Ctx) -> Result<(Vec<Service>, bool)> {
@@ -114,14 +123,23 @@ fn list(ctx: &Ctx) -> Result<(Vec<Service>, bool)> {
     Ok((services, false))
 }
 
-/// Whether stopping this service can cut the connection, now or after the next start.
-fn critical(name: &str, transport: Transport) -> bool {
-    // `boot` prepares the system for everything else.
-    ["network", "dropbear", "firewall", "boot"].contains(&name)
-        || match transport {
-            Transport::Ssh => name == "sshd",
-            Transport::Http => ["uhttpd", "rpcd", "nginx"].contains(&name),
-        }
+/// Why stopping this service can cut connections to the router or through it, now or after the
+/// next start.
+fn critical(name: &str, transport: Transport) -> Option<&'static str> {
+    let why = match name {
+        "network" => "it brings up every interface",
+        "dropbear" => "it is the SSH server",
+        "firewall" => "it sets up the rules and the address translation for the internet",
+        // `boot` prepares the system for everything else.
+        "boot" => "it prepares the system at the start",
+        "wpad" | "hostapd" => "it runs the Wi-Fi networks",
+        "dnsmasq" => "it gives the devices their addresses (DHCP) and names (DNS)",
+        "odhcpd" => "it gives the devices their IPv6 addresses and routes",
+        "sshd" if transport == Transport::Ssh => "it is the SSH server of this connection",
+        "uhttpd" | "rpcd" | "nginx" if transport == Transport::Http => "it carries this connection",
+        _ => return None,
+    };
+    Some(why)
 }
 
 /// Services that do their work and end. They never run, also when everything is fine.
@@ -154,9 +172,12 @@ fn act(ctx: &Ctx, clock: &dyn Clock, target: &Target, action: &str) -> Result<Ou
             ))
         })?;
     let critical = critical(name, ctx.config.router.transport);
-    if critical && matches!(action, "stop" | "disable") && !target.force {
+    if let Some(why) = critical
+        && matches!(action, "stop" | "disable")
+        && !target.force
+    {
         return Err(Error::failed(format!(
-            "{action} {name} can lock you out of the router; --force does it anyway"
+            "{action} {name} can cut connections to the router or through it, now or after the next start: {why}. --force does it anyway"
         )));
     }
     if target.dry_run {
@@ -165,7 +186,7 @@ fn act(ctx: &Ctx, clock: &dyn Clock, target: &Target, action: &str) -> Result<Ou
             format!("Would {action} {name}.\n"),
         ));
     }
-    let warning = if critical && !matches!(action, "start" | "enable") {
+    let warning = if critical.is_some() && !matches!(action, "start" | "enable") {
         " This can cut the connection to the router."
     } else {
         ""
@@ -173,12 +194,11 @@ fn act(ctx: &Ctx, clock: &dyn Clock, target: &Target, action: &str) -> Result<Ou
     ctx.confirm(&format!("Service {name}: {action}?{warning}"))?;
 
     match send(ctx, name, action, rpcd) {
-        // Restarting the network or the server we talk to.
-        Err(Error::Unreachable(_)) if critical => {
-            clock.sleep(Duration::from_secs(5));
-            ctx.router.reconnect()?;
-        }
-        other => other?,
+        Ok(result) => result?,
+        // Restarting the network or the server we talk to breaks the connection or lets it
+        // run into its time limit. Whether it worked is read below.
+        Err(e) if critical.is_some() && lost(&e) => back(ctx, clock)?,
+        Err(e) => return Err(e),
     }
 
     let wanted = |s: &Service| match action {
@@ -220,19 +240,40 @@ fn act(ctx: &Ctx, clock: &dyn Clock, target: &Target, action: &str) -> Result<Ou
     Ok(Outcome::new(data, text).with_exit(u8::from(!ok)))
 }
 
-/// `name` is one of the listed services.
-fn send(ctx: &Ctx, name: &str, action: &str, rpcd: bool) -> Result<()> {
+/// `name` is one of the listed services. The outer error is the connection's, the inner one the
+/// router's answer.
+fn send(ctx: &Ctx, name: &str, action: &str, rpcd: bool) -> Result<Result<()>> {
     if rpcd {
         let call = Call::write("rc", "init")
             .arg("name", name)
             .arg("action", action);
-        ctx.router.call(&call.timeout(60))?;
-    } else {
-        let script = format!("/etc/init.d/{name}");
-        let exec = Exec::write([script.as_str(), action]).timeout(60);
-        ctx.router.exec(&exec)?.ok(&format!("{script} {action}"))?;
+        return match ctx.router.call(&call.timeout(60)) {
+            Ok(_) => Ok(Ok(())),
+            Err(e) if lost(&e) => Err(e),
+            Err(e) => Ok(Err(e)),
+        };
     }
-    Ok(())
+    let script = format!("/etc/init.d/{name}");
+    let exec = Exec::write([script.as_str(), action]).timeout(60);
+    let out = ctx.router.exec(&exec)?;
+    Ok(out.ok(&format!("{script} {action}")).map(|_| ()))
+}
+
+/// Waits until a new connection works again.
+fn back(ctx: &Ctx, clock: &dyn Clock) -> Result<()> {
+    let mut last = None;
+    for _ in 0..12 {
+        clock.sleep(Duration::from_secs(5));
+        match ctx.router.reconnect() {
+            Ok(()) => return Ok(()),
+            Err(e @ (Error::IdentityChanged { .. } | Error::SignIn(_))) => return Err(e),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(Error::Unreachable(format!(
+        "the router did not answer again within a minute: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
 }
 
 #[cfg(test)]
@@ -245,7 +286,11 @@ mod tests {
     /// `works`: whether the actions have an effect.
     fn router(works: bool) -> FakeRouter {
         let mut s = json!({
+            "cron": {"start": 50, "enabled": true, "running": true},
             "dnsmasq": {"start": 19, "enabled": true, "running": true},
+            "odhcpd": {"enabled": true, "running": true},
+            "wpad": {"enabled": true, "running": true},
+            "network": {"enabled": true, "running": false},
             "dropbear": {"enabled": true, "running": true},
             "uhttpd": {"enabled": true, "running": true},
             "firewall": {"enabled": true, "running": false},
@@ -254,6 +299,10 @@ mod tests {
             "rc list" => Some(Ok(s.clone())),
             "rc init" => {
                 let name = c.params["name"].as_str().unwrap();
+                if name == "network" && c.params["action"] == "restart" {
+                    // The connection hangs while the interfaces go down and come back.
+                    return Some(Err(Error::failed("ubus did not finish within 60 seconds")));
+                }
                 let (key, value) = match c.params["action"].as_str().unwrap() {
                     "enable" => ("enabled", true),
                     "disable" => ("enabled", false),
@@ -286,7 +335,7 @@ mod tests {
     #[test]
     fn nothing_is_sent_without_confirmation() {
         let r = router(true);
-        let stop = |dry| Command::Stop(on("dnsmasq", false, dry));
+        let stop = |dry| Command::Stop(on("cron", false, dry));
         let e = go(&r, false, Transport::Ssh, stop(false)).unwrap_err();
         assert_eq!(e.exit_code(), 3);
         go(&r, true, Transport::Ssh, stop(true)).unwrap();
@@ -320,6 +369,42 @@ mod tests {
     }
 
     #[test]
+    fn what_devices_need_to_connect_needs_force_too() {
+        for name in ["wpad", "dnsmasq", "odhcpd", "network"] {
+            let r = router(true);
+            for c in [
+                Command::Stop(on(name, false, false)),
+                Command::Disable(on(name, false, true)),
+            ] {
+                let e = go(&r, true, Transport::Ssh, c).unwrap_err().to_string();
+                assert!(e.contains("--force") && e.contains(name), "{e}");
+            }
+            assert!(r.writes().is_empty(), "{name}");
+            let c = Command::Stop(on(name, true, false));
+            go(&r, true, Transport::Ssh, c).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_network_restart_that_cuts_the_connection_is_checked_not_failed() {
+        let r = router(true);
+        let o = go(
+            &r,
+            true,
+            Transport::Ssh,
+            Command::Restart(on("network", false, false)),
+        );
+        let o = o.unwrap();
+        assert_eq!(o.exit, 0, "{}", o.text);
+        // Another service that times out has really failed.
+        let r = router(true).handle(|c| {
+            (c.label() == "rc init").then(|| Err(Error::failed("ubus did not finish in time")))
+        });
+        let restart = Command::Restart(on("cron", false, false));
+        assert!(go(&r, true, Transport::Ssh, restart).is_err());
+    }
+
+    #[test]
     fn unknown_names_are_never_run() {
         let r = router(true);
         for name in ["nothing", "../../bin/x", "", "dnsmasq; reboot"] {
@@ -336,16 +421,40 @@ mod tests {
                 .unwrap()
                 .exit
         };
-        assert_eq!(exit(false, Command::Stop(on("dnsmasq", false, false))), 1);
-        assert_eq!(
-            exit(false, Command::Disable(on("dnsmasq", false, false))),
-            1
-        );
+        assert_eq!(exit(false, Command::Stop(on("cron", false, false))), 1);
+        assert_eq!(exit(false, Command::Disable(on("cron", false, false))), 1);
         // The firewall loads its rules and ends.
         assert_eq!(
             exit(true, Command::Restart(on("firewall", false, false))),
             0
         );
+    }
+
+    #[test]
+    fn the_list_without_rpcd_runs_no_script() {
+        use super::super::testenv::{executable, shell, unix};
+        let Some(sh) = shell() else { return };
+        let d = tempfile::tempdir().unwrap();
+        let root = unix(d.path());
+        for folder in ["etc/init.d", "etc/rc.d"] {
+            std::fs::create_dir_all(d.path().join(folder)).unwrap();
+        }
+        for name in ["cron", "dnsmasq", "odd", "x"] {
+            let script = d.path().join("etc/init.d").join(name);
+            executable(&script, "echo ran > \"$ROOT/ran\"\n");
+        }
+        for link in ["S50cron", "S19dnsmasq", "K10odd", "S10xodd", "S100x"] {
+            std::fs::write(d.path().join("etc/rc.d").join(link), "").unwrap();
+        }
+        let list = LIST.replace("/etc/", &format!("{root}/etc/"));
+        let out = std::process::Command::new(sh)
+            .args(["-c", &list])
+            .env("ROOT", &root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text, "cron 1\ndnsmasq 1\nodd 0\nx 1\n", "{out:?}");
+        assert!(!d.path().join("ran").exists(), "a script was run");
     }
 
     #[test]

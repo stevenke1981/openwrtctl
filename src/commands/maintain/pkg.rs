@@ -3,7 +3,7 @@ use crate::context::Ctx;
 use crate::error::{Error, Result};
 use crate::model::number;
 use crate::outcome::{Outcome, safe, table};
-use crate::packages::{Manager, Package, check_name, essential};
+use crate::packages::{Manager, Package, check_name, cuts_connection, essential};
 use crate::router::{Call, Exec, ExecOutput};
 use serde_json::{Value, json};
 
@@ -45,6 +45,9 @@ pub enum Command {
         /// Show what would be removed and change nothing
         #[arg(long)]
         dry_run: bool,
+        /// Also packages whose removal can cut connections (Wi-Fi, DHCP, network drivers)
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -67,7 +70,11 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
             dry_run,
             force,
         } => install(ctx, names, *dry_run, *force),
-        Command::Remove { names, dry_run } => remove(ctx, names, *dry_run),
+        Command::Remove {
+            names,
+            dry_run,
+            force,
+        } => remove(ctx, names, *dry_run, *force),
     }
 }
 
@@ -279,7 +286,7 @@ fn install(ctx: &Ctx, names: &[String], dry_run: bool, force: bool) -> Result<Ou
     ))
 }
 
-fn remove(ctx: &Ctx, names: &[String], dry_run: bool) -> Result<Outcome> {
+fn remove(ctx: &Ctx, names: &[String], dry_run: bool, force: bool) -> Result<Outcome> {
     let names = check_names(names)?;
     let transport = ctx.config.router.transport;
     if let Some(name) = names.iter().find(|n| essential(n, transport)) {
@@ -309,6 +316,16 @@ fn remove(ctx: &Ctx, names: &[String], dry_run: bool) -> Result<Outcome> {
         return Err(Error::failed(format!(
             "{name} stays: it would be removed together with {}, and the router needs it to start or to stay reachable",
             names.join(", ")
+        )));
+    }
+    let cutting: Vec<String> = gone
+        .iter()
+        .filter_map(|n| cuts_connection(n).map(|why| format!("{n} ({why})")))
+        .collect();
+    if !cutting.is_empty() && !force {
+        return Err(Error::failed(format!(
+            "removing {} can cut connections to the router or through it, now or after the next start. --force removes it anyway",
+            safe(&cutting.join(", "))
         )));
     }
     let mut text = format!("Will be removed: {}\n", safe(&gone.join(", ")));
@@ -359,7 +376,8 @@ mod tests {
             .handle_exec(move |e| {
                 let arg = |a: &str| e.argv.iter().any(|x| x == a);
                 let last = e.argv.last()?.clone();
-                let out = match e.argv.get(1)?.as_str() {
+                let verb = e.argv.iter().skip(1).find(|a| !a.starts_with("--"))?;
+                let out = match verb.as_str() {
                     "del" if arg("--simulate") => match last.as_str() {
                         "luci" => "(1/2) Purging luci (1)\n(2/2) Purging uhttpd (1)\n".into(),
                         n => format!("(1/1) Purging {n} (1)\n"),
@@ -414,9 +432,13 @@ mod tests {
         }
     }
     fn del(names: &[&str], dry_run: bool) -> Command {
+        del_forced(names, dry_run, false)
+    }
+    fn del_forced(names: &[&str], dry_run: bool, force: bool) -> Command {
         Command::Remove {
             names: names.iter().map(|n| n.to_string()).collect(),
             dry_run,
+            force,
         }
     }
     fn written(r: &FakeRouter) -> Vec<String> {
@@ -480,6 +502,33 @@ mod tests {
         let e = go(&r, true, Transport::Ssh, del(&["nothing"], false)).unwrap_err();
         assert!(e.to_string().contains("not installed"), "{e}");
         assert!(r.writes().is_empty());
+    }
+
+    #[test]
+    fn what_cuts_connections_needs_force() {
+        for name in [
+            "wpad-basic-mbedtls",
+            "dnsmasq",
+            "odhcpd-ipv6only",
+            "kmod-mt7915e",
+        ] {
+            let r = router(8000, true);
+            let install = Command::Install {
+                names: vec![name.into()],
+                dry_run: false,
+                force: false,
+            };
+            go(&r, true, Transport::Ssh, install).unwrap();
+            let before = r.writes().len();
+            for dry_run in [true, false] {
+                let e = go(&r, true, Transport::Ssh, del(&[name], dry_run)).unwrap_err();
+                let e = e.to_string();
+                assert!(e.contains(name) && e.contains("--force"), "{e}");
+            }
+            assert_eq!(r.writes().len(), before, "{name}");
+            go(&r, true, Transport::Ssh, del_forced(&[name], false, true)).unwrap();
+            assert_eq!(written(&r).last(), Some(&format!("apk del {name}")));
+        }
     }
 
     #[test]
