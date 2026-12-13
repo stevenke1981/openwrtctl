@@ -305,9 +305,9 @@ jobs:
         if: matrix.platform != 'linux/amd64'
         run: |
           sudo apt-get update -q
+          # Registers qemu-user (a static program) with the F flag, so it works in containers.
           sudo apt-get install -y -q --no-install-recommends qemu-user-binfmt
-          ls /proc/sys/fs/binfmt_misc/
-          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
+          grep -H flags /proc/sys/fs/binfmt_misc/qemu-aarch64
       - name: Install, upgrade and remove
         env:
           IMAGE: ${{ matrix.image }}
