@@ -11,6 +11,9 @@ pub trait Vault: Send + Sync {
 
 pub struct SystemVault;
 
+/// Whether this build has a credential store at all.
+pub const AVAILABLE: bool = cfg!(feature = "keyring");
+
 /// The library's message can contain the stored bytes, so only the kind of problem is shown.
 #[cfg(feature = "keyring")]
 fn failed(e: keyring::Error) -> Error {
@@ -49,8 +52,7 @@ impl Vault for SystemVault {
 }
 
 /// Builds without the `keyring` feature (the router packages) have no credential store.
-#[cfg(not(feature = "keyring"))]
-fn missing() -> Error {
+pub fn missing() -> Error {
     Error::failed(
         "credential store: this build of openwrtctl has none; use password_command, \
          OPENWRTCTL_PASSWORD or the prompt",

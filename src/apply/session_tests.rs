@@ -34,6 +34,8 @@ struct State {
     begin_takes: u64,
     /// The watchdog is gone, so only a cancellation restores.
     no_watchdog: bool,
+    /// The address this connection comes from; the router's own one is 192.0.2.1.
+    client: Option<std::net::IpAddr>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -86,6 +88,11 @@ fn out(text: &str) -> Result<ExecOutput> {
 
 impl Router for Sim {
     fn call(&self, call: &Call) -> Result<Value> {
+        if call.label() == "network.interface dump" {
+            return Ok(json!({"interface": [{"interface": "lan",
+                "ipv4-address": [{"address": "192.0.2.1", "mask": 24}],
+                "ipv6-prefix-assignment": [{"local-address": {"address": "fd00::1", "mask": 60}}]}]}));
+        }
         assert_eq!(
             (call.label().as_str(), call.effect),
             ("uci get", Effect::Read)
@@ -138,7 +145,13 @@ impl Router for Sim {
         out(&format!("{} 5 because\n", s.phase()))
     }
     fn session(&self) -> Result<SessionInfo> {
-        unreachable!()
+        let s = self.0.lock().unwrap();
+        Ok(SessionInfo {
+            transport: "ssh".into(),
+            host: "192.0.2.1".into(),
+            user: "root".into(),
+            client_address: Some(s.client.unwrap_or([192, 0, 2, 100].into())),
+        })
     }
     fn reconnect(&self) -> Result<()> {
         let mut s = self.0.lock().unwrap();
@@ -169,8 +182,11 @@ fn change() -> ChangeSet {
 fn with(f: impl FnOnce(&mut State)) -> (Sim, Result<()>) {
     let sim = Sim::default();
     f(&mut sim.0.lock().unwrap());
-    let result = run(&sim, &change(), &sim, &Witness::NewConnection);
-    (sim, result)
+    let result = run(&sim, &change(), &sim, &Witness::default());
+    if let Ok(how) = &result {
+        assert_eq!(*how, Some(Confirmed::NewConnection));
+    }
+    (sim, result.map(|_| ()))
 }
 
 /// A person who answers after `takes` seconds, and notes in `asked` what the router did then.
@@ -198,8 +214,9 @@ fn here(yes: Option<bool>, takes: u64, change: &ChangeSet) -> (Sim, Result<()>) 
         let state = sim.0.clone();
         Box::new(Answers { state, yes, takes }) as Box<dyn Person>
     });
-    let result = run(&sim, change, &sim, &Witness::Person(person));
-    (sim, result)
+    let here = Witness { here: true, person };
+    let result = run(&sim, change, &sim, &here);
+    (sim, result.map(|how| assert!(how.is_some())))
 }
 
 fn asked(sim: &Sim) -> Vec<String> {
@@ -224,7 +241,7 @@ fn a_connection_made_after_the_reload_confirms() {
 fn nothing_is_sent_when_nothing_would_change() {
     let sim = Sim::default();
     let same = ChangeSet::new("t", vec![UciOp::set("network", "lan", "proto", "static")]);
-    run(&sim, &same, &sim, &Witness::NewConnection).unwrap();
+    assert_eq!(run(&sim, &same, &sim, &Witness::default()).unwrap(), None);
     assert!(sim.0.lock().unwrap().asked.is_empty());
 }
 
@@ -434,7 +451,62 @@ fn on_the_router_the_person_is_never_asked_about_other_settings() {
         yes: true,
         takes: 0,
     });
-    let result = run(&sim, &change(), &sim, &Witness::Person(Some(person)));
+    let here = Witness {
+        here: true,
+        person: Some(person),
+    };
+    let result = run(&sim, &change(), &sim, &here);
     assert_eq!(result.unwrap_err().exit_code(), 8);
     assert!(!asked(&sim).iter().any(|a| a.starts_with("person")));
+}
+
+/// `ssh 127.0.0.1` or to its own address on the router: a new connection proves nothing there.
+#[test]
+fn a_connection_from_the_router_itself_needs_a_person_too() {
+    for client in [
+        "127.0.0.1",
+        "::1",
+        "192.0.2.1",
+        "::ffff:192.0.2.1",
+        "fd00::1",
+    ] {
+        let sim = Sim::default();
+        sim.0.lock().unwrap().client = Some(client.parse().unwrap());
+        let e = run(&sim, &change(), &sim, &Witness::default()).unwrap_err();
+        assert_eq!(e.exit_code(), 3, "{client}: {e}");
+        assert!(e.to_string().contains("from the router itself"), "{e}");
+        assert!(asked(&sim).is_empty(), "nothing was sent");
+        let sim = Sim::default();
+        sim.0.lock().unwrap().client = Some(client.parse().unwrap());
+        let person = Box::new(Answers {
+            state: sim.0.clone(),
+            yes: true,
+            takes: 30,
+        });
+        let witness = Witness {
+            here: false,
+            person: Some(person),
+        };
+        let how = run(&sim, &change(), &sim, &witness).unwrap();
+        assert_eq!(how, Some(Confirmed::Person), "{client}");
+        assert!(asked(&sim).iter().any(|a| a.starts_with("person ready")));
+    }
+    // A connection from elsewhere is confirmed by itself; nobody is asked.
+    let (sim, result) = with(|s| s.client = Some("192.0.2.77".parse().unwrap()));
+    result.unwrap();
+    assert!(!asked(&sim).iter().any(|a| a.starts_with("person")));
+}
+
+#[test]
+fn what_confirmed_it_is_told() {
+    let hostname = ChangeSet::new("t", vec![UciOp::set("system", "lan", "proto", "dhcp")]);
+    let sim = Sim::default();
+    let here = Witness {
+        here: true,
+        person: None,
+    };
+    assert_eq!(
+        run(&sim, &hostname, &sim, &here).unwrap(),
+        Some(Confirmed::Harmless)
+    );
 }

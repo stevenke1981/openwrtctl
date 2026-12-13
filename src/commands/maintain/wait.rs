@@ -69,6 +69,12 @@ pub fn uptime(router: &dyn Router) -> Result<u64> {
 
 /// Tells the router to restart. Losing the connection meanwhile is expected.
 pub fn restart(router: &dyn Router) -> Result<()> {
+    restart_answered(router).map(|_| ())
+}
+
+/// Like `restart`. `false`: there was no clean answer, which a restart causes, but also a ubus that
+/// does not run or a shell that ended; only `until_back` can tell.
+pub fn restart_answered(router: &dyn Router) -> Result<bool> {
     let refused = |e: &Error| {
         matches!(
             e,
@@ -87,11 +93,12 @@ pub fn restart(router: &dyn Router) -> Result<()> {
         return router
             .exec(&Exec::write(["reboot"]))
             .and_then(|o| o.ok("reboot"))
-            .map(|_| ());
+            .map(|_| true);
     }
     match result {
-        Err(e) if !lost(&e) => Err(e),
-        _ => Ok(()),
+        Ok(_) => Ok(true),
+        Err(e) if lost(&e) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

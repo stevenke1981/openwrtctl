@@ -1,4 +1,4 @@
-use super::wait::{Mark, ends_with_router, restart, until_back};
+use super::wait::{Mark, ends_with_router, restart, restart_answered, until_back};
 use super::{Env, progress};
 use crate::context::Ctx;
 use crate::error::{Error, Result};
@@ -42,12 +42,21 @@ fn run_with(ctx: &Ctx, args: &Args, env: &Env) -> Result<Outcome> {
     ctx.confirm(&format!(
         "Restart {name}? Every connection through it breaks for about a minute.{ends}"
     ))?;
+    let mark = Mark::now(router, env.clock.as_ref())?;
     if here {
         // Nothing can wait for the router to come back: the restart ends this program.
         progress(&format!(
             "Restarting {name}. openwrtctl runs on it and ends now as well."
         ));
-        restart(router)?;
+        if !restart_answered(router)? {
+            // No clean answer: if this program is still running a while later, it did not restart.
+            let limit = Duration::from_secs(args.timeout);
+            let uptime = until_back(ctx, env.clock.as_ref(), mark, limit)?;
+            return Ok(Outcome::new(
+                json!({"restarted": true, "uptime": uptime}),
+                format!("{name} is back.\n"),
+            ));
+        }
         return Ok(Outcome::new(
             json!({"restarted": null, "requested": true}),
             format!(
@@ -55,7 +64,6 @@ fn run_with(ctx: &Ctx, args: &Args, env: &Env) -> Result<Outcome> {
             ),
         ));
     }
-    let mark = Mark::now(router, env.clock.as_ref())?;
     restart(router)?;
     if args.no_wait {
         return Ok(Outcome::new(
@@ -134,8 +142,32 @@ mod tests {
         assert_eq!(o.data, json!({"restarted": null, "requested": true}));
         assert!(o.text.contains("ends with it"), "{}", o.text);
         assert_eq!(r.writes().len(), 1);
-        let info = |s: &crate::testing::Sent| matches!(s, crate::testing::Sent::Call(c) if c.method == "info");
-        assert!(!r.sent().iter().any(info), "never waits");
+        let info = |s: &&crate::testing::Sent| matches!(s, crate::testing::Sent::Call(c) if c.method == "info");
+        assert_eq!(r.sent().iter().filter(info).count(), 1, "never waits");
+    }
+
+    #[test]
+    fn on_the_router_itself_a_failed_request_is_not_a_restart() {
+        // ubus does not run, so `system reboot` fails, and the router keeps running.
+        let failed = Error::failed("system reboot failed: ubus is not running");
+        let r = FakeRouter::new()
+            .on(
+                "system",
+                "board",
+                json!({"hostname": "gate", "model": "Acme One"}),
+            )
+            .on("system", "info", json!({"uptime": 5000}))
+            .handle(move |c| (c.method == "reboot").then(|| Err(failed.clone())));
+        let mut ctx = r.ctx();
+        ctx.yes = true;
+        ctx.config.router.transport = crate::config::Transport::Local;
+        let args = Args {
+            no_wait: false,
+            timeout: 60,
+            dry_run: false,
+        };
+        let e = run_with(&ctx, &args, &env(&FakeFetch::default(), "x".as_ref())).unwrap_err();
+        assert!(e.to_string().contains("did not restart"), "{e}");
     }
 
     #[test]
