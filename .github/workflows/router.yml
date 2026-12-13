@@ -114,7 +114,8 @@ jobs:
           "$RUNNER_TEMP/zig/bin/pip" install --quiet --require-hashes --only-binary :all: -r "$RUNNER_TEMP/zig-requirements.txt"
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends qemu-user-static
+          # Ubuntu 26.04 has no qemu-user-static package any more; qemu-user is static itself.
+          sudo apt-get install -y -q --no-install-recommends qemu-user
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: router-${{ matrix.target }}
@@ -131,7 +132,7 @@ jobs:
             --target "$TARGET" ${BUILD_STD:+"$BUILD_STD"}
       - name: Check the binary
         env:
-          QEMU: qemu-${{ matrix.qemu }}-static
+          QEMU: qemu-${{ matrix.qemu }}
         run: |
           bin="target/$TARGET/router/openwrtctl"
           file "$bin"
@@ -152,6 +153,7 @@ jobs:
               fi
               ;;
           esac
+          file "$(command -v "$QEMU")"
           "$QEMU" "$bin" --version
           size=$(stat -c %s "$bin")
           echo "$TARGET: $size bytes"
