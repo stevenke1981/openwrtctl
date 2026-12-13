@@ -25,6 +25,10 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
             ssh(ctx, &destination, args.reset)
         }
         Transport::Http => http(ctx, &ctx.config, args.reset, &Pins::standard()?),
+        Transport::Local => Ok(Outcome::new(
+            json!({"host": null, "keys": [], "changed": false, "file": null}),
+            "Nothing to trust: openwrtctl runs on the router itself, without a connection.\n",
+        )),
     }
 }
 
@@ -133,6 +137,17 @@ pub fn http(ctx: &Ctx, config: &Config, reset: bool, pins: &Pins) -> Result<Outc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_the_router_there_is_nothing_to_trust() {
+        let router = crate::testing::FakeRouter::new();
+        let mut ctx = router.ctx();
+        ctx.config.router.transport = Transport::Local;
+        let out = run(&ctx, &Args { reset: true }).unwrap();
+        assert!(out.text.contains("Nothing to trust"), "{}", out.text);
+        assert_eq!(out.data["changed"], false);
+        assert_eq!(router.sent(), []);
+    }
 
     #[test]
     fn one_changed_key_is_a_change() {

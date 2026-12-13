@@ -1,4 +1,5 @@
 //! Restarting the router and waiting until it is really back.
+use crate::config::Transport;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
 use crate::model::number;
@@ -29,6 +30,14 @@ impl Clock for SystemClock {
 }
 
 const POLL: Duration = Duration::from_secs(5);
+/// On the router itself: how long a restart may take to end this program.
+const ENDS_WITHIN: Duration = Duration::from_secs(180);
+
+/// Whether openwrtctl runs on the router itself, so that a restart ends it too and nothing can
+/// wait for the router to come back.
+pub fn ends_with_router(ctx: &Ctx) -> bool {
+    ctx.config.router.transport == Transport::Local
+}
 /// A router that is starting can reject sign-ins for a moment.
 const SIGN_IN_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -94,8 +103,17 @@ pub fn lost(e: &Error) -> bool {
     )
 }
 
-/// Waits until the router answers again after a restart and returns its uptime.
+/// Waits until the router answers again after a restart and returns its uptime. On the router
+/// itself the restart ends this program first; it only notices when the restart does not come.
 pub fn until_back(ctx: &Ctx, clock: &dyn Clock, mark: Mark, limit: Duration) -> Result<u64> {
+    let mut limit = limit;
+    if ends_with_router(ctx) {
+        super::progress(
+            "openwrtctl runs on the router itself and ends when it restarts, so it cannot see it \
+             come back. Sign in again in a few minutes.",
+        );
+        limit = limit.min(ENDS_WITHIN);
+    }
     let started = clock.now();
     let mut rejected: Option<Duration> = None;
     let mut still_running = false;
@@ -176,6 +194,18 @@ mod tests {
     fn a_router_that_keeps_running_is_not_back() {
         let e = wait((0..40).map(|i| Some(900 + i * 5)).collect()).unwrap_err();
         assert!(e.to_string().contains("did not restart"), "{e}");
+    }
+
+    #[test]
+    fn on_the_router_itself_only_a_restart_that_does_not_come_is_noticed() {
+        let (r, clock) = (router(vec![Some(900)]), FakeClock::default());
+        let mut ctx = r.ctx();
+        ctx.config.router.transport = Transport::Local;
+        assert!(ends_with_router(&ctx));
+        let mark = Mark::now(&r, &clock).unwrap();
+        let e = until_back(&ctx, &clock, mark, Duration::from_secs(900)).unwrap_err();
+        assert!(e.to_string().contains("did not restart"), "{e}");
+        assert!(clock.now() <= ENDS_WITHIN + POLL, "{:?}", clock.now());
     }
 
     #[test]

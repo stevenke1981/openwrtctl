@@ -21,7 +21,7 @@ the old ones when nobody confirms. This page describes how, and what it cannot p
    the watchdog waits for a confirmation. Earlier ones are ignored, because a connection can still
    work thanks to the old settings.
 5. `openwrtctl` makes a completely new connection, compares the active settings with the expected
-   ones, and confirms.
+   ones, and confirms. When it runs on the router itself, a person confirms instead; see below.
 6. The watchdog writes the new files next to the old ones on flash, calls `sync`, removes the mounts
    and renames the files into place.
 7. `openwrtctl` reads everything back again and reports success only if it matches.
@@ -86,7 +86,36 @@ A change that nobody confirms never writes to the flash.
   next restart or when a lease runs out.
 - **Others at the same moment**: while a change waits, saving the same file in LuCI or with
   `uci commit` fails, and that program may drop what it had staged.
-- **Reachability for others**: the check proves that *this* computer can sign in.
+- **Reachability for others**: the check proves that *this* computer can sign in. On the router
+  itself it is your word that you could.
+
+## On the router itself (`local`)
+
+When openwrtctl runs on the router (`transport = "local"`), there is no connection: a "new
+connection" is just another shell on the same system and always works, whatever the change did to
+addresses, firewall rules, Wi-Fi or the SSH server. It proves nothing, so openwrtctl never confirms
+such a change by itself there:
+
+- A change of any configuration except `system` and `luci` counts as one that can cut access.
+- The router waits at least 180 seconds for the confirmation instead of 90.
+- When the new settings are active and read back as expected, openwrtctl asks in the terminal. You
+  open a **new** connection to the router (a new SSH session, or LuCI in a new browser tab) and type
+  `yes` only if it works. The session that runs openwrtctl does not count: an open connection can
+  keep working after a firewall change that blocks new ones.
+- Anything but `yes`, or no answer in time, cancels the change at once and the old settings return.
+  If the change ends your session, openwrtctl usually ends with it, nobody confirms, and the router restores
+  the old settings by itself, as in the table above.
+- Without a terminal, with `--no-input` or from cron, such a change is refused before
+  anything is sent (exit status 3). `--yes` answers the questions before a change, never this one.
+  Changes of `system` and `luci` settings are confirmed as usual.
+
+This proof is weaker than the one over SSH: openwrtctl cannot check that you really tried a new
+connection, it can only ask. Changing `dropbear` settings from an SSH session can end that session,
+and openwrtctl with it, before you can answer; such a change then always rolls back. Make it from
+another computer, or run openwrtctl in `screen` or `tmux`.
+
+`reboot`, `upgrade install` and `backup restore` end openwrtctl too when the router restarts. They
+say so and do not report a failure because of it.
 
 ## Why not rpcd's own rollback
 
@@ -101,6 +130,7 @@ end all processes a service has started when that service restarts, and changing
 
 ## Requirements
 
-Root access over SSH and the programs `sh`, `uci`, `ubus`, `mount`, `umount`, `flock`, `pgrep`,
-`cmp`, `awk` and `df`, which are all in a default OpenWrt image. The change and the script travel on
-stdin, which the HTTP API cannot pass on: over HTTP, settings can be shown but not changed.
+Root access over SSH, or openwrtctl running as root on the router, and the programs `sh`, `uci`,
+`ubus`, `mount`, `umount`, `flock`, `pgrep`, `cmp`, `awk` and `df`, which are all in a default
+OpenWrt image. The change and the script travel on stdin, which the HTTP API cannot pass on: over
+HTTP, settings can be shown but not changed.
