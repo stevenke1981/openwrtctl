@@ -132,20 +132,72 @@ impl ChangeSet {
             rollback_secs: 90,
         }
     }
+    /// Whether this can cut somebody off the router: addresses, routes, firewall rules, Wi-Fi,
+    /// DHCP, or the servers that let people in. Only a few configurations cannot.
+    pub fn can_cut_access(&self) -> bool {
+        self.ops.iter().any(|o| !HARMLESS.contains(&o.config()))
+    }
+}
+
+/// Configurations whose changes never cut access to the router.
+const HARMLESS: [&str; 2] = ["system", "luci"];
+
+/// Who decides that the owner can still reach the router with the new settings.
+pub enum Witness {
+    /// A completely new connection from this computer. openwrtctl confirms by itself.
+    NewConnection,
+    /// openwrtctl runs on the router itself, where a new "connection" always works and proves
+    /// nothing. A person confirms each change that can cut access, after trying a new
+    /// connection of their own. `None`: nobody can be asked, so such changes are refused.
+    Person(Option<Box<dyn Person>>),
+}
+
+/// Somebody who can tell whether the router can still be reached.
+pub trait Person: Send + Sync {
+    /// Asks `question` and waits at most `secs` seconds. Only a "yes" in time counts.
+    fn confirms(&self, question: &str, secs: u64) -> bool;
+}
+
+/// The person at this terminal.
+pub struct Terminal;
+
+impl Person for Terminal {
+    fn confirms(&self, question: &str, secs: u64) -> bool {
+        use std::io::Write;
+        eprint!("{question} [yes/N] ");
+        let _ = std::io::stderr().flush();
+        let (answer, answered) = std::sync::mpsc::channel();
+        // Stays blocked when nobody answers; the program ends soon after.
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_ok() {
+                let _ = answer.send(line);
+            }
+        });
+        match answered.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(line) => line.trim().eq_ignore_ascii_case("yes"),
+            Err(_) => {
+                eprintln!();
+                false
+            }
+        }
+    }
 }
 
 /// Abstracted so that commands can be tested without a router.
 pub trait Applier: Send + Sync {
     /// Applies all changes or none. The router itself restores the old settings unless a *new*
-    /// connection confirms the new ones in time (`Error::RolledBack`). The caller has already asked
-    /// the user.
+    /// connection, or on the router itself a person, confirms the new ones in time
+    /// (`Error::RolledBack`). The caller has already asked the user.
     fn apply(&self, router: &dyn Router, change: &ChangeSet) -> Result<()>;
 }
 
-pub struct SafeApplier;
+pub struct SafeApplier {
+    pub witness: Witness,
+}
 
 impl Applier for SafeApplier {
     fn apply(&self, router: &dyn Router, change: &ChangeSet) -> Result<()> {
-        session::run(router, change, &session::SystemClock::new())
+        session::run(router, change, &session::SystemClock::new(), &self.witness)
     }
 }

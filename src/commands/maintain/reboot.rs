@@ -1,4 +1,4 @@
-use super::wait::{Mark, restart, until_back};
+use super::wait::{Mark, ends_with_router, restart, until_back};
 use super::{Env, progress};
 use crate::context::Ctx;
 use crate::error::{Error, Result};
@@ -34,9 +34,27 @@ fn run_with(ctx: &Ctx, args: &Args, env: &Env) -> Result<Outcome> {
             format!("Would restart {name}.\n"),
         ));
     }
+    let here = ends_with_router(ctx);
+    let ends = match here {
+        true => " openwrtctl runs on it and ends too.",
+        false => "",
+    };
     ctx.confirm(&format!(
-        "Restart {name}? Every connection through it breaks for about a minute."
+        "Restart {name}? Every connection through it breaks for about a minute.{ends}"
     ))?;
+    if here {
+        // Nothing can wait for the router to come back: the restart ends this program.
+        progress(&format!(
+            "Restarting {name}. openwrtctl runs on it and ends now as well."
+        ));
+        restart(router)?;
+        return Ok(Outcome::new(
+            json!({"restarted": null, "requested": true}),
+            format!(
+                "{name} restarts now. openwrtctl runs on it and ends with it, so it cannot check that it comes back: sign in again in a minute or two.\n"
+            ),
+        ));
+    }
     let mark = Mark::now(router, env.clock.as_ref())?;
     restart(router)?;
     if args.no_wait {
@@ -99,6 +117,25 @@ mod tests {
         assert_eq!(go(&r, false, false, false).unwrap_err().exit_code(), 3);
         go(&r, true, false, true).unwrap();
         assert!(r.writes().is_empty());
+    }
+
+    #[test]
+    fn on_the_router_itself_it_does_not_wait_for_itself() {
+        let r = router();
+        let mut ctx = r.ctx();
+        ctx.yes = true;
+        ctx.config.router.transport = crate::config::Transport::Local;
+        let args = Args {
+            no_wait: false,
+            timeout: 60,
+            dry_run: false,
+        };
+        let o = run_with(&ctx, &args, &env(&FakeFetch::default(), "x".as_ref())).unwrap();
+        assert_eq!(o.data, json!({"restarted": null, "requested": true}));
+        assert!(o.text.contains("ends with it"), "{}", o.text);
+        assert_eq!(r.writes().len(), 1);
+        let info = |s: &crate::testing::Sent| matches!(s, crate::testing::Sent::Call(c) if c.method == "info");
+        assert!(!r.sent().iter().any(info), "never waits");
     }
 
     #[test]

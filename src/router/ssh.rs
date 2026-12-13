@@ -1,11 +1,12 @@
 //! The router over the system's `ssh` program.
 use super::process::{self, End, Markers};
 use super::remote::Script;
+use super::shell::{self, Job, Ran, Runner};
 use super::ssh_target::{Destination, Resolved, ssh_program};
-use super::{Call, Effect, Exec, ExecOutput, Router, SessionInfo, secrets, ssh_error};
+use super::{Call, Exec, ExecOutput, Router, SessionInfo, ssh_error};
 use crate::config::Config;
 use crate::error::{Error, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,20 +15,6 @@ use std::time::Duration;
 
 /// Signing in and the key exchange, which is slow on small routers, on top of `ConnectTimeout`.
 const SIGN_IN: Duration = Duration::from_secs(25);
-
-/// Reads `{object, method, params, timeout}` from stdin, so that the parameters never show up in a
-/// process list. 101: the ubus module is missing and nothing was sent. 100: other failures.
-const UCODE_CALL: &str = r#"let fs, ubus;
-try { fs = require("fs"); ubus = require("ubus"); } catch (e) { exit(101); }
-let q = json(fs.stdin.read("all"));
-let c = ubus.connect(null, q.timeout);
-if (!c) { warn("cannot connect to ubus\n"); exit(100); }
-let r = c.call(q.object, q.method, q.params);
-let e = ubus.error(true);
-if (type(e) == "int") exit(e);
-if (e) { warn(e, "\n"); exit(100); }
-if (r != null) printf("%J\n", r);
-"#;
 
 pub struct SshRouter {
     destination: Destination,
@@ -79,6 +66,24 @@ impl SshRouter {
         }
     }
 
+    /// Ends the connection that other calls share, if there is one. A host that `check` refuses
+    /// never had a connection, and starting `ssh` with it is exactly what `check` prevents.
+    fn close_shared(&self) {
+        let args = self.sharing();
+        if !self.share.swap(false, Ordering::Relaxed) || self.sockets.is_none() {
+            return;
+        }
+        let d = &self.destination;
+        if d.check().is_err() {
+            return;
+        }
+        let mut command = process::quiet(&d.program);
+        command.args(args).args(["-O", "exit", "--", &d.host]);
+        let _ = process::run(&mut command, vec![], Duration::from_secs(5), None);
+    }
+}
+
+impl Runner for SshRouter {
     fn run(&self, script: Script, timeout: Duration, job: &Job) -> Result<Ran> {
         let d = &self.destination;
         d.check()?;
@@ -101,222 +106,37 @@ impl SshRouter {
                 _ => ssh_error::explain(&d.host, &report.before, done.status),
             });
         }
-        if done.end == End::TooMuchOutput {
-            return Err(Error::failed(format!(
-                "{} printed more than {} MiB and was stopped{}",
-                job.label,
-                process::MAX_STDOUT >> 20,
-                job.maybe_done()
-            )));
-        }
-        match report.exit {
-            Some(exit) => Ok(Ran {
-                script,
-                output: ExecOutput {
-                    exit,
-                    stdout: done.stdout,
-                    stderr: report.stderr,
-                },
-            }),
-            None if done.end == End::TimedOut => Err(Error::failed(format!(
-                "{} did not finish within {} seconds{}",
-                job.label,
-                timeout.as_secs(),
-                job.maybe_done()
-            ))),
-            None => Err(Error::Unreachable(format!(
-                "the connection to {} broke while {} was running{}",
-                d.host,
-                job.label,
-                job.maybe_done()
-            ))),
-        }
+        let host = &d.host;
+        shell::finish(
+            script,
+            done,
+            report.stderr,
+            report.exit,
+            timeout,
+            job,
+            || {
+                Error::Unreachable(format!(
+                    "the connection to {host} broke while {} was running{}",
+                    job.label,
+                    job.maybe_done()
+                ))
+            },
+        )
     }
-
-    fn exec_as(&self, exec: &Exec, label: String, grace: u64) -> Result<ExecOutput> {
-        let job = Job {
-            label,
-            effect: exec.effect,
-        };
-        let timeout = Duration::from_secs(exec.timeout_secs.saturating_add(grace).max(1));
-        let script = Script::one(&exec.argv, &exec.stdin)?;
-        Ok(self.run(script, timeout, &job)?.output)
-    }
-
-    /// For parameters that must not be seen by other programs on the router.
-    fn call_hidden(&self, call: &Call) -> Result<Value> {
-        let request = json!({
-            "object": call.object,
-            "method": call.method,
-            "params": call.params,
-            "timeout": call.timeout_secs.max(1),
-        });
-        let exec = Exec {
-            argv: vec!["ucode".into(), "-e".into(), UCODE_CALL.into()],
-            stdin: request.to_string().into_bytes(),
-            effect: call.effect,
-            timeout_secs: call.timeout_secs,
-        };
-        let out = self.exec_as(&exec, call.label(), 10)?;
-        if !matches!(out.exit, 101 | 127) {
-            return answer(call, out.exit, &out.stdout, &out.stderr);
-        }
-        if secrets::holds_secret(&call.params) {
-            return Err(Error::failed(format!(
-                "{} was not sent: without the packages ucode, ucode-mod-fs and ucode-mod-ubus on \
-                 the router, its parameters would be visible to other programs there",
-                call.label()
-            )));
-        }
-        self.call_plain(call)
-    }
-
-    fn call_plain(&self, call: &Call) -> Result<Value> {
-        let exec = Exec {
-            argv: ubus_argv(call),
-            stdin: vec![],
-            effect: call.effect,
-            timeout_secs: call.timeout_secs,
-        };
-        let out = self.exec_as(&exec, call.label(), 10)?;
-        answer(call, out.exit, &out.stdout, &out.stderr)
-    }
-
-    /// Ends the connection that other calls share, if there is one. A host that `check` refuses
-    /// never had a connection, and starting `ssh` with it is exactly what `check` prevents.
-    fn close_shared(&self) {
-        let args = self.sharing();
-        if !self.share.swap(false, Ordering::Relaxed) || self.sockets.is_none() {
-            return;
-        }
-        let d = &self.destination;
-        if d.check().is_err() {
-            return;
-        }
-        let mut command = process::quiet(&d.program);
-        command.args(args).args(["-O", "exit", "--", &d.host]);
-        let _ = process::run(&mut command, vec![], Duration::from_secs(5), None);
-    }
-}
-
-struct Job {
-    label: String,
-    effect: Effect,
-}
-
-impl Job {
-    fn maybe_done(&self) -> &'static str {
-        match self.effect {
-            Effect::Read => "",
-            Effect::Write => "; it may still be running or may have been carried out",
-        }
-    }
-}
-
-struct Ran {
-    script: Script,
-    output: ExecOutput,
-}
-
-fn ubus_argv(call: &Call) -> Vec<String> {
-    let timeout = call.timeout_secs.max(1).to_string();
-    let mut argv: Vec<String> = ["ubus", "-t", &timeout, "-S", "call"]
-        .map(String::from)
-        .into();
-    argv.extend([call.object.clone(), call.method.clone()]);
-    if !call.params.is_empty() {
-        argv.push(Value::from(call.params.clone()).to_string());
-    }
-    argv
-}
-
-/// The result of `ubus call`, whose exit status is the ubus status.
-fn answer(call: &Call, exit: i32, stdout: &[u8], stderr: &[u8]) -> Result<Value> {
-    match exit {
-        0 => {}
-        1..=99 => {
-            return Err(Error::Ubus {
-                object: call.object.clone(),
-                method: call.method.clone(),
-                code: exit.into(),
-            });
-        }
-        127 => {
-            return Err(Error::failed(
-                "the router has no `ubus` program: is this OpenWrt?",
-            ));
-        }
-        _ => {
-            let text = String::from_utf8_lossy(stderr);
-            return Err(Error::failed(match text.trim() {
-                "" => format!("{} failed: ubus is not running", call.label()),
-                t => format!("{} failed: {t}", call.label()),
-            }));
-        }
-    }
-    let text = String::from_utf8_lossy(stdout);
-    let mut values: Vec<Value> = serde_json::Deserializer::from_str(&text)
-        .into_iter()
-        .collect::<Result<_, _>>()
-        .map_err(|e| Error::failed(format!("{}: unreadable answer: {e}", call.label())))?;
-    // Some methods (`session list`) reply several times.
-    Ok(match values.len() {
-        0 => Value::Null,
-        1 => values.remove(0),
-        _ => Value::Array(values),
-    })
 }
 
 impl Router for SshRouter {
     fn call(&self, call: &Call) -> Result<Value> {
-        if call.object.starts_with('-') || call.method.starts_with('-') {
-            return Err(Error::Usage(format!(
-                "{} is not a ubus method",
-                call.label()
-            )));
-        }
-        if secrets::is_sensitive(call) {
-            self.call_hidden(call)
-        } else {
-            self.call_plain(call)
-        }
+        shell::call(self, call)
     }
 
     /// Reads without secrets go over one connection.
     fn calls(&self, calls: &[Call]) -> Vec<Result<Value>> {
-        let simple = |c: &Call| c.effect == Effect::Read && !secrets::is_sensitive(c);
-        let valid = |c: &Call| !c.object.starts_with('-') && !c.method.starts_with('-');
-        if calls.len() < 2 || !calls.iter().all(|c| simple(c) && valid(c)) {
-            return calls.iter().map(|c| self.call(c)).collect();
-        }
-        let seconds = calls
-            .iter()
-            .fold(10u64, |s, c| s.saturating_add(c.timeout_secs.max(1)));
-        let job = Job {
-            label: "a group of ubus calls".into(),
-            effect: Effect::Read,
-        };
-        let argvs: Vec<_> = calls.iter().map(ubus_argv).collect();
-        let ran = Script::many(&argvs)
-            .and_then(|script| self.run(script, Duration::from_secs(seconds), &job));
-        match ran {
-            Ok(ran) => {
-                let parts = ran.script.split(&ran.output.stdout);
-                calls
-                    .iter()
-                    .enumerate()
-                    .map(|(i, call)| match parts.get(i) {
-                        Some((stdout, exit)) => answer(call, *exit, stdout, b""),
-                        None => Err(Error::failed(format!("{} gave no answer", call.label()))),
-                    })
-                    .collect()
-            }
-            Err(e) => calls.iter().map(|_| Err(e.clone())).collect(),
-        }
+        shell::calls(self, calls)
     }
 
     fn exec(&self, exec: &Exec) -> Result<ExecOutput> {
-        self.exec_as(exec, exec.label(), 0)
+        shell::exec(self, exec)
     }
 
     fn objects(&self, pattern: &str) -> Result<BTreeMap<String, Value>> {
@@ -392,19 +212,5 @@ mod tests {
         assert_eq!(ip("192.0.2.9 50000 192.0.2.1 22").unwrap(), "192.0.2.9");
         assert_eq!(ip("fe80::2%br-lan 1 fe80::1 22").unwrap(), "fe80::2");
         assert_eq!(ip(""), None);
-    }
-
-    #[test]
-    fn ubus_answers() {
-        let call = Call::read("a", "b");
-        let of = |exit, out: &str| answer(&call, exit, out.as_bytes(), b"");
-        assert_eq!(of(0, "").unwrap(), Value::Null);
-        assert_eq!(of(0, "{\"x\":1}\n").unwrap(), json!({"x": 1}));
-        assert_eq!(of(0, "{}\n{}\n").unwrap(), json!([{}, {}]));
-        assert!(of(4, "").unwrap_err().is_missing());
-        assert_eq!(of(6, "").unwrap_err().exit_code(), 5);
-        assert!(!of(127, "").unwrap_err().is_missing());
-        assert!(!of(255, "").unwrap_err().is_missing());
-        assert!(of(0, "oops").is_err());
     }
 }

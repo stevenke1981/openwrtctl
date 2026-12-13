@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::model::release::Board;
 use crate::outcome::{Outcome, safe};
 use crate::router::http::{HttpRouter, host_port, url};
+use crate::router::local::LocalRouter;
 use crate::router::ssh::SshRouter;
 use crate::router::ssh_target::{Destination, check_host, ssh_program};
 use crate::router::tls::Pins;
@@ -40,6 +41,9 @@ pub struct Args {
     /// Take the password from OPENWRTCTL_PASSWORD every time
     #[arg(long, requires = "http")]
     pub env: bool,
+    /// openwrtctl runs on the router itself: use its own shell, no address or sign-in
+    #[arg(long, conflicts_with_all = ["host", "http", "user", "port", "key"])]
+    pub local: bool,
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
@@ -47,6 +51,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     let mut to_store = None;
     let (session, board) = match new.router.transport {
         Transport::Ssh => over_ssh(ctx, &new)?,
+        Transport::Local => test(&LocalRouter::new())?,
         Transport::Http => {
             let address = url(&new)?;
             // The certificate is shown and confirmed like an SSH host key, before any password.
@@ -75,10 +80,24 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
 fn plan(ctx: &Ctx, args: &Args) -> Result<Config> {
     let old = &ctx.config;
     let mut new = old.clone();
-    new.router.transport = match args.http {
-        true => Transport::Http,
-        false => Transport::Ssh,
+    // It is saved to the user's own file, which then replaces the system-wide one.
+    new.system = None;
+    new.router.transport = match (args.http, args.local) {
+        (true, _) => Transport::Http,
+        (false, true) => Transport::Local,
+        (false, false) => Transport::Ssh,
     };
+    if args.local {
+        new.router.host.clear();
+        if !old.router.host.is_empty() {
+            new.ssh = Ssh::default();
+            new.http = Http {
+                keyring_service: old.http.keyring_service.clone(),
+                ..Default::default()
+            };
+        }
+        return Ok(new);
+    }
     let mut missing = vec![];
     match &args.host {
         Some(h) => new.router.host = h.clone(),
@@ -186,7 +205,12 @@ fn save(
     let file = config::file(&ctx.config)?;
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // The user's file starts as a copy of the system-wide one the settings came from.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match &ctx.config.system {
+            Some(system) => std::fs::read_to_string(system)
+                .map_err(|e| Error::failed(format!("cannot read {}: {e}", system.display())))?,
+            None => String::new(),
+        },
         Err(e) => {
             return Err(Error::failed(format!(
                 "cannot read {}: {e}",
@@ -285,6 +309,74 @@ mod tests {
         assert_eq!(new.http.url, "https://[2001:db8::1]:8443/ubus");
         assert_eq!(new.http.password_command, ["pass", "-x"]);
         assert_eq!(new.http.source, Source::Command);
+    }
+
+    #[test]
+    fn local_needs_no_host_and_drops_the_old_routers_settings() {
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config.router.host = "192.0.2.1".into();
+        ctx.config.ssh.port = 2222;
+        ctx.config.system = Some("/etc/openwrtctl/config.toml".into());
+        let new = plan(&ctx, &args(&["--local"])).unwrap();
+        assert_eq!(new.router.transport, Transport::Local);
+        assert_eq!((new.router.host.as_str(), new.ssh.port), ("", 0));
+        assert_eq!(new.system, None, "saved to the user's own file");
+        for line in [
+            &["--local", "192.0.2.1"][..],
+            &["--local", "--http"],
+            &["--local", "--user", "x"],
+        ] {
+            use clap::Parser;
+            #[derive(clap::Parser)]
+            struct Line {
+                #[command(flatten)]
+                args: Args,
+            }
+            assert!(
+                Line::try_parse_from([&["x"], line].concat()).is_err(),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_is_saved_only_where_it_works() {
+        if std::path::Path::new(crate::router::local::RELEASE_FILE).exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config.file = dir.path().join("config.toml");
+        let e = run(&ctx, &args(&["--local"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("OpenWrt router itself"), "{e}");
+        assert!(!ctx.config.file.exists());
+    }
+
+    #[test]
+    fn the_users_file_starts_from_the_system_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system.toml");
+        std::fs::write(
+            &system,
+            "# installed\n[router]\ntransport = \"local\"\n[alert]\nmax_celsius = 70\n",
+        )
+        .unwrap();
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config = Config::parse(&std::fs::read_to_string(&system).unwrap()).unwrap();
+        ctx.config.file = dir.path().join("mine.toml");
+        ctx.config.system = Some(system);
+        let new = plan(&ctx, &args(&["--local"])).unwrap();
+        let session = SessionInfo {
+            transport: "local".into(),
+            host: "gate".into(),
+            user: "root".into(),
+            client_address: None,
+        };
+        save(&ctx, &new, None, &session, None).unwrap();
+        let saved = Config::load(Some(&ctx.config.file)).unwrap();
+        assert_eq!(saved.alert.max_celsius, 70);
+        assert_eq!(saved.router.transport, Transport::Local);
     }
 
     #[test]

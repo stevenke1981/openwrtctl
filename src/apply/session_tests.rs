@@ -2,11 +2,11 @@ use super::*;
 use crate::apply::UciOp;
 use crate::router::{Call, Effect, SessionInfo};
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A router that behaves like the agent, with a clock that jumps.
 #[derive(Default)]
-struct Sim(Mutex<State>);
+struct Sim(Arc<Mutex<State>>);
 
 #[derive(Default)]
 struct State {
@@ -169,8 +169,41 @@ fn change() -> ChangeSet {
 fn with(f: impl FnOnce(&mut State)) -> (Sim, Result<()>) {
     let sim = Sim::default();
     f(&mut sim.0.lock().unwrap());
-    let result = run(&sim, &change(), &sim);
+    let result = run(&sim, &change(), &sim, &Witness::NewConnection);
     (sim, result)
+}
+
+/// A person who answers after `takes` seconds, and notes in `asked` what the router did then.
+struct Answers {
+    state: Arc<Mutex<State>>,
+    yes: bool,
+    takes: u64,
+}
+
+impl Person for Answers {
+    fn confirms(&self, question: &str, secs: u64) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let note = format!("person {} {secs}", s.phase());
+        s.asked.push(note);
+        assert!(question.contains("NEW connection"), "{question}");
+        s.now += self.takes;
+        self.yes
+    }
+}
+
+/// On the router itself: `yes` is the person's answer, `None` nobody to ask.
+fn here(yes: Option<bool>, takes: u64, change: &ChangeSet) -> (Sim, Result<()>) {
+    let sim = Sim::default();
+    let person = yes.map(|yes| {
+        let state = sim.0.clone();
+        Box::new(Answers { state, yes, takes }) as Box<dyn Person>
+    });
+    let result = run(&sim, change, &sim, &Witness::Person(person));
+    (sim, result)
+}
+
+fn asked(sim: &Sim) -> Vec<String> {
+    sim.0.lock().unwrap().asked.clone()
 }
 
 fn count(sim: &Sim, what: &str) -> usize {
@@ -191,7 +224,7 @@ fn a_connection_made_after_the_reload_confirms() {
 fn nothing_is_sent_when_nothing_would_change() {
     let sim = Sim::default();
     let same = ChangeSet::new("t", vec![UciOp::set("network", "lan", "proto", "static")]);
-    run(&sim, &same, &sim).unwrap();
+    run(&sim, &same, &sim, &Witness::NewConnection).unwrap();
     assert!(sim.0.lock().unwrap().asked.is_empty());
 }
 
@@ -338,4 +371,70 @@ fn without_a_watchdog_a_late_cancellation_restores() {
     });
     assert_eq!(result.unwrap_err().exit_code(), 8);
     assert_eq!(count(&sim, "cancel"), 1);
+}
+
+#[test]
+fn on_the_router_a_person_confirms_after_trying_a_new_connection() {
+    let (sim, result) = here(Some(true), 30, &change());
+    result.unwrap();
+    let asked = asked(&sim);
+    let person: Vec<&String> = asked.iter().filter(|a| a.starts_with("person")).collect();
+    assert_eq!(person.len(), 1, "{asked:?}");
+    // Asked only when the new settings are active and read back, with time to try them.
+    assert!(person[0].starts_with("person ready "), "{person:?}");
+    let secs: u64 = person[0].rsplit(' ').next().unwrap().parse().unwrap();
+    assert!(secs >= 120, "{secs}");
+    let position = |what: &str| asked.iter().position(|a| a == what);
+    assert!(position(person[0]) < position("confirm"), "{asked:?}");
+    assert_eq!(sim.0.lock().unwrap().secs, PERSON_SECS);
+    assert_eq!((count(&sim, "confirm"), count(&sim, "finish")), (1, 1));
+}
+
+#[test]
+fn on_the_router_no_or_no_answer_restores_at_once() {
+    let (sim, result) = here(Some(false), 5, &change());
+    assert_eq!(result.unwrap_err().exit_code(), 8);
+    assert_eq!((count(&sim, "confirm"), count(&sim, "cancel")), (0, 1));
+    assert!(!sim.0.lock().unwrap().new_active());
+    // A "yes" that comes after the router gave up does not keep anything.
+    let (sim, result) = here(Some(true), 400, &change());
+    assert_eq!(result.unwrap_err().exit_code(), 8);
+    assert!(!sim.0.lock().unwrap().new_active());
+}
+
+#[test]
+fn on_the_router_without_a_person_nothing_that_can_cut_access_is_sent() {
+    let (sim, result) = here(None, 0, &change());
+    let e = result.unwrap_err();
+    assert_eq!(e.exit_code(), 3, "{e}");
+    assert!(e.to_string().contains("nothing was changed"), "{e}");
+    assert!(e.to_string().contains("network"), "{e}");
+    assert!(asked(&sim).is_empty(), "nothing was sent");
+}
+
+#[test]
+fn on_the_router_a_harmless_change_needs_nobody() {
+    let hostname = ChangeSet::new("t", vec![UciOp::set("system", "lan", "proto", "dhcp")]);
+    assert!(!hostname.can_cut_access());
+    assert!(change().can_cut_access());
+    let (sim, result) = here(None, 0, &hostname);
+    result.unwrap();
+    assert_eq!(count(&sim, "confirm"), 1);
+    assert!(!asked(&sim).iter().any(|a| a.starts_with("person")));
+    assert_eq!(sim.0.lock().unwrap().secs, 90);
+}
+
+#[test]
+fn on_the_router_the_person_is_never_asked_about_other_settings() {
+    let sim = Sim::default();
+    sim.0.lock().unwrap().garbles = true;
+    let state = sim.0.clone();
+    let person = Box::new(Answers {
+        state,
+        yes: true,
+        takes: 0,
+    });
+    let result = run(&sim, &change(), &sim, &Witness::Person(Some(person)));
+    assert_eq!(result.unwrap_err().exit_code(), 8);
+    assert!(!asked(&sim).iter().any(|a| a.starts_with("person")));
 }

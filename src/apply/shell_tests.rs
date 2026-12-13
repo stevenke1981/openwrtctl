@@ -175,7 +175,12 @@ fn the_applier_and_the_agent_understand_each_other() {
         folder: folder.clone(),
     };
     let change = ChangeSet::new("t", vec![UciOp::set("firewall", "a", "x", "it is 2")]);
-    let result = session::run(&router, &change, &session::SystemClock::new());
+    let result = session::run(
+        &router,
+        &change,
+        &session::SystemClock::new(),
+        &super::Witness::NewConnection,
+    );
     let log = std::fs::read_to_string(folder.join("log")).unwrap_or_default();
     result.unwrap_or_else(|e| panic!("{e}\n{log}"));
     assert_eq!(

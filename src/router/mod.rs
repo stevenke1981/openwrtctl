@@ -1,9 +1,11 @@
 //! The router as the commands see it.
 
 pub mod http;
+pub mod local;
 pub mod process;
 pub mod remote;
 pub mod secrets;
+mod shell;
 pub mod ssh;
 mod ssh_error;
 pub mod ssh_target;
@@ -129,7 +131,7 @@ impl ExecOutput {
 /// How this connection is signed in. Never contains a secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionInfo {
-    /// `ssh` or `http`.
+    /// `ssh`, `http` or `local`.
     pub transport: String,
     pub host: String,
     pub user: String,
@@ -155,7 +157,8 @@ pub trait Router: Send + Sync {
     }
     fn session(&self) -> Result<SessionInfo>;
     /// Drops the connection and proves that a completely new one works. Used to check that a
-    /// network or firewall change did not lock us out.
+    /// network or firewall change did not lock us out. With `local` there is no connection, so
+    /// this proves nothing about reaching the router.
     fn reconnect(&self) -> Result<()>;
 }
 
