@@ -29,29 +29,37 @@ pub struct Difference {
     pub new: Option<String>,
 }
 
-/// Whether the value of an option must not be shown. Switches such as `PasswordAuth` are no secret.
+/// Whether the value of an option must not be shown, judged by the last word of its name: `key`,
+/// `pin`, `pass`, the 802.11r key lists `r0kh` and `r1kh`, or an ending such as `pwd`,
+/// `password`, `psk`, `secret`, `token` or `credential`. Public keys (`public_key`, `pubkey`,
+/// `hostkey`) are published on purpose and are shown; so are switches such as `PasswordAuth`
+/// and timers such as `wpa_group_rekey`. The rest is hidden rather than guessed. The MCP server
+/// uses the same rule.
 pub fn is_secret(option: &str) -> bool {
     let o = option.to_ascii_lowercase();
     let o = o.trim_end_matches(|c: char| c.is_ascii_digit());
-    let ends = [
+    let Some(last) = o.rsplit(['_', '-']).next() else {
+        return false;
+    };
+    const WORDS: &[&str] = &["key", "pin", "pass", "r0kh", "r1kh"];
+    const ENDS: &[&str] = &[
+        "pwd",
         "password",
         "passwd",
         "passphrase",
+        "pincode",
+        "psk",
         "secret",
         "token",
-        "psk",
-        "private_key",
+        "credential",
+        "credentials",
         "privatekey",
-        "preshared_key",
         "presharedkey",
         "apikey",
-        "api_key",
-        "_key",
-        "_pin",
-        "credentials",
     ];
-    let public = o.ends_with("public_key") || o.ends_with("host_key");
-    matches!(o, "key" | "pass" | "pin" | "pwd") || (!public && ends.iter().any(|e| o.ends_with(e)))
+    let public = o.contains("public") || o.contains("pubkey") || o.ends_with("hostkey");
+    let public = public || o.ends_with("host_key");
+    !public && (WORDS.contains(&last) || ENDS.iter().any(|e| o.ends_with(e)))
 }
 
 pub fn shown(option: &str, values: &[String]) -> String {
@@ -290,6 +298,14 @@ mod tests {
             "wpa_psk",
             "wps_pin",
             "api_key",
+            "priv_key_pwd",
+            "priv_key2_pwd",
+            "pincode",
+            "credential",
+            "r0kh",
+            "r1kh",
+            "key3",
+            "Auth-Token",
         ] {
             assert!(is_secret(o), "{o}");
         }
@@ -300,6 +316,13 @@ mod tests {
             "encryption",
             "keepalive",
             "mapping",
+            "monkey",
+            "key_mgmt",
+            "wpa_group_rekey",
+            "pubkey",
+            "hostkey",
+            "ft_psk_generate_local",
+            "keyfile",
         ] {
             assert!(!is_secret(o), "{o}");
         }

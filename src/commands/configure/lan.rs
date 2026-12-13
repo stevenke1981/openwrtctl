@@ -1,4 +1,5 @@
 //! Which networks the router has and through which of them this computer is connected.
+use crate::config::is_public;
 use crate::context::Ctx;
 use crate::error::Result;
 use crate::model::uci::Section;
@@ -100,20 +101,53 @@ pub fn configured(section: &Section) -> Vec<Ipv4Net> {
         .collect()
 }
 
-/// The interface this connection comes through, when it can be told.
-pub fn carrier<'a>(session: &SessionInfo, all: &'a [Interface]) -> Option<&'a Interface> {
+/// Through which interface this connection comes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Carrier<'a> {
+    Through(&'a Interface),
+    /// Why it cannot be told. Guessing could cut the connection.
+    Unknown(String),
+}
+
+/// Only an address in one of the router's networks, or a public one through the default route,
+/// tells the interface. A link-local address can be on any of them, and a private address outside
+/// of them comes through another router, which can be on any of them too.
+pub fn carrier<'a>(session: &SessionInfo, all: &'a [Interface]) -> Carrier<'a> {
+    let unknown = |why: &str| Carrier::Unknown(why.to_string());
+    let Some(client) = session.client_address.map(|c| c.to_canonical()) else {
+        return unknown("the router does not say from which address this computer connects");
+    };
     let up = || all.iter().filter(|i| i.up);
-    if let Some(client) = session.client_address {
-        if let Some(i) = up().find(|i| i.holds(client)) {
-            return Some(i);
-        }
-        // From further away the packets leave through the default route.
-        if let Some(i) = up().find(|i| !i.gateways.is_empty()) {
-            return Some(i);
-        }
+    if client.is_loopback() || all.iter().any(|i| i.owns(client)) {
+        return unknown("this connection comes through a tunnel or proxy on the router");
     }
-    let host: IpAddr = session.host.parse().ok()?;
-    up().find(|i| i.owns(host))
+    let link_local = match client {
+        IpAddr::V4(a) => a.is_link_local(),
+        IpAddr::V6(a) => a.is_unicast_link_local(),
+    };
+    if link_local {
+        return unknown("a link-local address does not tell the interface");
+    }
+    let longest = |i: &&Interface| {
+        let nets = i.addresses.iter().filter(|n| n.contains(&client));
+        nets.map(IpNet::prefix_len).max()
+    };
+    if let Some(i) = up().filter(|i| longest(i).is_some()).max_by_key(longest) {
+        return Carrier::Through(i);
+    }
+    if !is_public(client) {
+        return unknown(&format!(
+            "{client} is in no network of the router, so it comes through another router"
+        ));
+    }
+    let family = |g: &String| {
+        g.parse::<IpAddr>()
+            .is_ok_and(|g| g.is_ipv4() == client.is_ipv4())
+    };
+    match up().find(|i| i.gateways.iter().any(family)) {
+        Some(i) => Carrier::Through(i),
+        None => unknown("the router has no default route for this address"),
+    }
 }
 
 #[cfg(test)]
@@ -147,7 +181,10 @@ pub mod tests {
             user: "root".into(),
             client_address: client.map(|c| c.parse().unwrap()),
         };
-        let found = |client, host| carrier(&session(client, host), &all).map(|i| i.name.clone());
+        let found = |client, host| match carrier(&session(client, host), &all) {
+            Carrier::Through(i) => Some(i.name.clone()),
+            Carrier::Unknown(_) => None,
+        };
         assert_eq!(found(Some("192.0.2.100"), "gw").as_deref(), Some("lan"));
         assert_eq!(
             found(Some("::ffff:192.0.2.100"), "gw").as_deref(),
@@ -155,8 +192,18 @@ pub mod tests {
         );
         assert_eq!(found(Some("fd00::5"), "gw").as_deref(), Some("lan"));
         assert_eq!(found(Some("203.0.113.5"), "gw").as_deref(), Some("wan"));
-        assert_eq!(found(None, "192.0.2.1").as_deref(), Some("lan"));
-        assert_eq!(found(None, "gw"), None);
+        // Not to be guessed: link-local, behind another router, the router itself, a public IPv6
+        // address without an IPv6 default route, or no address at all.
+        for client in [
+            "fe80::1",
+            "169.254.3.4",
+            "10.9.8.7",
+            "192.0.2.1",
+            "2001:db8::5",
+        ] {
+            assert_eq!(found(Some(client), "192.0.2.1"), None, "{client}");
+        }
+        assert_eq!(found(None, "192.0.2.1"), None);
         assert_eq!(all[2].errors, ["NO_DEVICE"]);
     }
 

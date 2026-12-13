@@ -27,13 +27,13 @@ enum Command {
     Up {
         interface: String,
         #[command(flatten)]
-        dry: DryRun,
+        switch: Switch,
     },
     /// Stop an interface until it is started again or the router restarts
     Down {
         interface: String,
         #[command(flatten)]
-        dry: DryRun,
+        switch: Switch,
     },
 }
 
@@ -62,6 +62,15 @@ struct Set {
     dry: DryRun,
 }
 
+#[derive(Debug, Clone, Copy, clap::Args)]
+struct Switch {
+    /// Go ahead although it cannot be told whether this connection goes through the interface
+    #[arg(long)]
+    force: bool,
+    #[command(flatten)]
+    dry: DryRun,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
 enum Proto {
     Dhcp,
@@ -83,8 +92,14 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     match &args.command {
         Command::Show => show(ctx),
         Command::Set(a) => set(ctx, a),
-        Command::Up { interface, dry } => switch(ctx, interface, true, *dry),
-        Command::Down { interface, dry } => switch(ctx, interface, false, *dry),
+        Command::Up {
+            interface,
+            switch: s,
+        } => switch(ctx, interface, true, *s),
+        Command::Down {
+            interface,
+            switch: s,
+        } => switch(ctx, interface, false, *s),
     }
 }
 
@@ -347,24 +362,28 @@ fn usable(n: Ipv4Net) -> Result<()> {
 fn reachable(ctx: &Ctx, name: &str, m: &Move, warnings: &mut Vec<String>) -> Result<()> {
     let session = ctx.router.session()?;
     let all = lan::live(ctx)?;
-    let Some(carrier) = lan::carrier(&session, &all) else {
-        warnings.push(
-            "could not tell which interface this connection uses; if it is this one, the router restores the old settings by itself".into(),
-        );
-        return Ok(());
-    };
-    if carrier.name != name {
-        return Ok(());
-    }
     let new = m.new.as_deref().unwrap_or_default();
     let host: Option<IpAddr> = session.host.parse().ok();
+    // Without the address it connects to, no connection reaches the router, whichever way it came.
+    let this = all.iter().find(|i| i.name == name);
     let host_goes = match host {
-        Some(IpAddr::V4(h)) => carrier.owns(h.into()) && !new.iter().any(|n| n.addr() == h),
+        Some(IpAddr::V4(h)) => {
+            this.is_some_and(|i| i.owns(h.into())) && !new.iter().any(|n| n.addr() == h)
+        }
         _ => false,
     };
-    let we_lose_it = match session.client_address.map(|c| c.to_canonical()) {
-        Some(IpAddr::V4(c)) => {
-            carrier.holds(c.into()) && m.new.is_some() && !new.iter().any(|n| n.contains(&c))
+    let ours = match lan::carrier(&session, &all) {
+        lan::Carrier::Through(c) => Some(c).filter(|c| c.name == name),
+        lan::Carrier::Unknown(why) => {
+            warnings.push(format!(
+                "it cannot be told which interface this connection uses ({why}); if it is {name}, the router restores the old settings by itself"
+            ));
+            None
+        }
+    };
+    let we_lose_it = match (ours, session.client_address.map(|c| c.to_canonical())) {
+        (Some(c), Some(IpAddr::V4(ip))) => {
+            c.holds(ip.into()) && m.new.is_some() && !new.iter().any(|n| n.contains(&ip))
         }
         _ => false,
     };
@@ -377,7 +396,7 @@ fn reachable(ctx: &Ctx, name: &str, m: &Move, warnings: &mut Vec<String>) -> Res
             safe(&session.host)
         )));
     }
-    if m.new.is_none() || host.is_none() {
+    if ours.is_some() && (m.new.is_none() || host.is_none()) {
         warnings.push(format!(
             "this connection uses {name}; if {} does not lead to the new address, the router restores the old settings",
             session.host
@@ -417,7 +436,8 @@ fn leases(ctx: &Ctx, name: &str, m: &Move, warnings: &mut Vec<String>) {
 }
 
 /// These calls are not settings, so nothing undoes them: what would cut the connection is refused.
-fn switch(ctx: &Ctx, name: &str, up: bool, dry: DryRun) -> Result<Outcome> {
+fn switch(ctx: &Ctx, name: &str, up: bool, s: Switch) -> Result<Outcome> {
+    let dry = s.dry;
     let all = lan::live(ctx)?;
     let now = all.iter().find(|i| i.name == name);
     let now = now.ok_or_else(|| Error::failed(format!("there is no interface {name:?}")))?;
@@ -434,19 +454,32 @@ fn switch(ctx: &Ctx, name: &str, up: bool, dry: DryRun) -> Result<Outcome> {
         false => format!("Stop the interface {name} until it is started again?"),
     };
     if now.up {
-        match lan::carrier(&ctx.router.session()?, &all) {
+        let session = ctx.router.session()?;
+        let host = session.host.parse::<IpAddr>().ok();
+        let cut = || {
+            Error::failed(format!(
+                "this connection goes through {name}; nothing could start it again after it stops. Connect over another interface"
+            ))
+        };
+        if host.is_some_and(|h| now.owns(h)) {
+            return Err(cut());
+        }
+        match lan::carrier(&session, &all) {
             // A tunnel runs on top of the interface with the default route.
-            Some(c)
+            lan::Carrier::Through(c)
                 if c.name == name
                     || (!now.gateways.is_empty()
                         && !matches!(c.proto.as_str(), "static" | "dhcp")) =>
             {
+                return Err(cut());
+            }
+            lan::Carrier::Through(_) => {}
+            lan::Carrier::Unknown(why) if !s.force => {
                 return Err(Error::failed(format!(
-                    "this connection goes through {name}; nothing could start it again after it stops. Connect over another interface"
+                    "it cannot be told whether this connection goes through {name}: {why}. If it does, only a restart of the router brings it back. Add --force if it does not"
                 )));
             }
-            Some(_) => {}
-            None => {
+            lan::Carrier::Unknown(_) => {
                 question = format!(
                     "It is unknown whether this connection goes through {name}. If it does, only a restart of the router brings it back. {question}"
                 );

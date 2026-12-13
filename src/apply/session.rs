@@ -16,6 +16,11 @@ const ASK: &str =
 
 /// Seconds after the end of the waiting time in which the router reloads the old settings.
 const RESTORE: u64 = 100;
+/// The longest the agent may take to start a change or to cancel one: waiting for the lock (10),
+/// restoring an abandoned change (watchdog 17, `undo` 70 and 20 for each configuration), and
+/// preparing the new one (20).
+const AGENT_SECS: u64 = 300;
+const RESTARTED: &str = "the router restarted before the new settings were confirmed";
 
 pub trait Clock {
     fn seconds(&self) -> u64;
@@ -99,6 +104,9 @@ pub fn run(router: &dyn Router, change: &ChangeSet, clock: &dyn Clock) -> Result
     eprintln!(
         "Applying; the router restores the old settings unless a new connection confirms within {secs} seconds."
     );
+    let sent = router.exec(&begin);
+    // The router starts waiting only after `begin` has ended, which can take minutes when it
+    // first restores an abandoned change.
     let session = Session {
         router,
         clock,
@@ -107,26 +115,31 @@ pub fn run(router: &dyn Router, change: &ChangeSet, clock: &dyn Clock) -> Result
         after: plan.after,
         end: clock.seconds() + secs,
     };
-    match router.exec(&begin) {
+    match sent {
         Ok(o) if o.exit == 0 => session.settle(),
-        // 255 is what `ssh` reports when the connection broke.
-        Ok(o) if o.exit != 255 => Err(Error::failed(format!(
+        // The agent's refusals, all before it changes anything.
+        Ok(o) if (10..=17).contains(&o.exit) => Err(Error::failed(format!(
             "nothing was changed: {}",
             match String::from_utf8_lossy(&o.stderr).trim() {
                 "" => format!("the router answered with status {}", o.exit),
                 why => why.to_string(),
             }
         ))),
+        // The transports report a broken connection as an error, so this is the shell's own
+        // status: it was killed, or it could not run the agent. Whether the watchdog was started
+        // before that is unknown.
+        Ok(o) => session.give_up(
+            format!(
+                "the router stopped the start of the change (status {})",
+                o.exit
+            ),
+            false,
+        ),
         Err(e) if never_ran(&e) => Err(e),
-        lost => {
-            let why = lost
-                .err()
-                .map_or("connection closed".into(), |e| e.to_string());
-            session.give_up(
-                format!("the connection broke while the change was sent: {why}"),
-                false,
-            )
-        }
+        Err(e) => session.give_up(
+            format!("the connection broke while the change was sent: {e}"),
+            false,
+        ),
     }
 }
 
@@ -137,7 +150,7 @@ fn begin(id: &str, secs: u64, configs: &Configs, batch: &str) -> Exec {
     argv.extend(configs.keys().map(String::as_str));
     Exec::write(argv)
         .stdin(format!("{AGENT}#OPS\n{batch}#END\n"))
-        .timeout(60)
+        .timeout(AGENT_SECS)
 }
 
 /// Errors after which the program cannot have been started.
@@ -147,7 +160,8 @@ fn never_ran(e: &Error) -> bool {
         Error::Ubus {
             code: 2 | 3 | 4 | 6,
             ..
-        } | Error::ReadOnly(_)
+        } | Error::NotSent(_)
+            | Error::ReadOnly(_)
             | Error::SignIn(_)
             | Error::IdentityChanged { .. }
             | Error::Usage(_)
@@ -160,6 +174,8 @@ impl Session<'_> {
         let argv = ["sh", "-c", ASK, "sh", command, &self.id];
         let exec = match command {
             "status" => Exec::read(argv),
+            // Without a watchdog, cancelling restores the old settings itself.
+            "cancel" => Exec::write(argv).timeout(AGENT_SECS),
             _ => Exec::write(argv),
         };
         Status::parse(&self.router.exec(&exec)?)
@@ -179,7 +195,7 @@ impl Session<'_> {
         self.clock.sleep(3);
         while self.clock.seconds() < self.end {
             match self.status() {
-                Ok(Status::Unknown) => return self.compare(),
+                Ok(Status::Unknown) => return self.compare(RESTARTED.into()),
                 Ok(Status::RolledBack(why)) => return self.undone(why),
                 Ok(Status::Committed) => return self.verify(),
                 Ok(Status::Ready) if was_ready => match self.reads_back(&self.after) {
@@ -214,7 +230,7 @@ impl Session<'_> {
             match last {
                 Ok(Status::Committed) => return self.verify(),
                 Ok(Status::RolledBack(why)) => return self.undone(why),
-                Ok(Status::Unknown) => return self.compare(),
+                Ok(Status::Unknown) => return self.compare(RESTARTED.into()),
                 _ if self.clock.seconds() >= end => break,
                 _ => {}
             }
@@ -240,14 +256,25 @@ impl Session<'_> {
         }
         let mut last = String::new();
         while self.clock.seconds() < self.end + RESTORE {
+            let late = self.clock.seconds() >= self.end + 20;
             match self.status() {
                 Ok(Status::RolledBack(_)) => return self.undone(why),
-                Ok(Status::Unknown) => return self.compare(),
+                Ok(Status::Unknown) => {
+                    return self.compare(format!("{why}; the router has the old settings"));
+                }
                 Ok(Status::Committed) => return self.verify(),
                 Ok(Status::Prepared) if self.clock.seconds() >= self.end => {
                     return Err(Error::failed(
                         "nothing was changed: the router never started the change",
                     ));
+                }
+                // Procd gives up restarting a watchdog that crashed 10 times in an hour. The
+                // agent then restores when it is asked to cancel.
+                Ok(s @ (Status::Working | Status::Ready)) if late => {
+                    last = format!("last seen: {s:?}");
+                    if let Ok(Status::RolledBack(_)) = self.ask("cancel") {
+                        return self.undone(why);
+                    }
                 }
                 Ok(s) => last = format!("last seen: {s:?}"),
                 Err(e) => last = e.to_string(),
@@ -296,7 +323,8 @@ impl Session<'_> {
     }
 
     /// The router forgot about the change, so only the settings themselves can tell.
-    fn compare(&self) -> Result<()> {
+    /// For a router that does not know the change (any more). `old`: why it has the old settings.
+    fn compare(&self, old: String) -> Result<()> {
         let unknown = |e: Error| {
             Error::failed(format!(
                 "the router forgot about the change, probably because it restarted, and its settings could not be read: {e}. See {}",
@@ -307,9 +335,7 @@ impl Session<'_> {
             return Ok(());
         }
         Err(match self.reads_back(&self.before).map_err(unknown)? {
-            None => Error::RolledBack(
-                "the router restarted before the new settings were confirmed".into(),
-            ),
+            None => Error::RolledBack(old),
             Some(place) => Error::failed(format!(
                 "the router restarted during the change and has neither the old nor the new settings ({place}); see {}",
                 self.how_to_check()
