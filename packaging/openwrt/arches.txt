@@ -17,9 +17,10 @@
 # x86-64 baseline.
 x86_64-unknown-linux-musl x86_64
 
-# Rust i586 = cpu "pentium" (no MMX, no SSE). OpenWrt builds pentium-mmx
-# (for example x86/geode) and pentium4 (x86/generic); both run plain Pentium code.
-i586-unknown-linux-musl i386_pentium-mmx i386_pentium4
+# Rust i686 = cpu "pentium4" (SSE2), which ring needs on 32-bit x86 (it refuses to build for
+# i586). OpenWrt's i386_pentium4 (x86/generic) runs it. i386_pentium-mmx (x86/geode) has no SSE2
+# and gets no package.
+i686-unknown-linux-musl i386_pentium4
 
 # Rust aarch64 = ARMv8.0-A (+outline-atomics, LSE only if the CPU has it).
 # Every aarch64_* architecture is ARMv8.0-A or later.

@@ -33,7 +33,7 @@ mipsel_24kc
 | Binary (Rust target) | OpenWrt architectures |
 |---|---|
 | `x86_64-unknown-linux-musl` | `x86_64` |
-| `i586-unknown-linux-musl` | `i386_pentium-mmx`, `i386_pentium4` |
+| `i686-unknown-linux-musl` | `i386_pentium4` |
 | `aarch64-unknown-linux-musl` | `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_cortex-a76`, `aarch64_generic` |
 | `armv7-unknown-linux-musleabihf` | `arm_cortex-a5_vfpv4`, `arm_cortex-a7_neon-vfpv4`, `arm_cortex-a7_vfpv4`, `arm_cortex-a8_vfpv3`, `arm_cortex-a9_neon`, `arm_cortex-a9_vfpv3-d16`, `arm_cortex-a15_neon-vfpv4` |
 | `armv7-unknown-linux-musleabi` | `arm_cortex-a7`, `arm_cortex-a9` |
@@ -41,7 +41,7 @@ mipsel_24kc
 | `mips-unknown-linux-musl` | `mips_24kc`, `mips_4kec` (24.10 only) |
 | `mipsel-unknown-linux-musl` | `mipsel_24kc`, `mipsel_24kc_24kf`, `mipsel_74kc` |
 
-There is no package for `mips_mips32` and `mipsel_mips32` (their CPUs cannot run the MIPS32r2 binary),
+There is no package for `i386_pentium-mmx` (no SSE2, which the TLS library needs), `mips_mips32` and `mipsel_mips32` (their CPUs cannot run the MIPS32r2 binary),
 nor for `arm_fa526`, `armeb_xscale`, `mips64*`, `powerpc*`, `riscv64*` and `loongarch64_generic`.
 
 ## Install

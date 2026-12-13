@@ -87,7 +87,7 @@ expect fail 'RUST_TARGET' --binary "$e/x86_64" --arch x86_64
 expect fail 'not an ELF file' --binary "$e/text" --target $x --arch x86_64
 expect fail 'ends early' --binary "$e/short" --target $x --arch x86_64
 expect ok '' --binary "$e/aarch64" --target aarch64-unknown-linux-musl --arch aarch64_cortex-a53 --arch aarch64_generic
-expect ok '' --binary "$e/i386" --target i586-unknown-linux-musl --arch i386_pentium-mmx
+expect ok '' --binary "$e/i386" --target i686-unknown-linux-musl --arch i386_pentium4
 expect fail 'ELF class 1' --binary "$e/i386" --target $x --arch x86_64
 expect ok '' --binary "$e/arm-hf" --target armv7-unknown-linux-musleabihf --arch arm_cortex-a7_neon-vfpv4
 expect fail 'soft-float ARM binary' --binary "$e/arm-soft" --target armv7-unknown-linux-musleabihf --arch arm_cortex-a7_neon-vfpv4
