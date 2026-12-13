@@ -28,6 +28,10 @@ pub enum Error {
     SignIn(String),
     #[error("{0}")]
     Unreachable(String),
+    /// The router could not be reached, and nothing at all reached it: no program started, no
+    /// byte of a command or its input. Unlike `Unreachable`, a write may safely count as not done.
+    #[error("{0}")]
+    NotSent(String),
     /// The SSH host key or the TLS certificate is not the one that was trusted before.
     #[error("the identity of {host} changed: {detail}")]
     IdentityChanged { host: String, detail: String },
@@ -62,7 +66,7 @@ impl Error {
             Error::SignIn(_) => 4,
             Error::Ubus { code: 6, .. } => 5,
             Error::Ubus { .. } => 1,
-            Error::Unreachable(_) => 6,
+            Error::Unreachable(_) | Error::NotSent(_) => 6,
             Error::IdentityChanged { .. } => 7,
             Error::RolledBack(_) => 8,
         }
@@ -76,7 +80,7 @@ impl Error {
             Error::NeedInput { .. } => "need_input",
             Error::Declined => "declined",
             Error::SignIn(_) => "sign_in",
-            Error::Unreachable(_) => "unreachable",
+            Error::Unreachable(_) | Error::NotSent(_) => "unreachable",
             Error::IdentityChanged { .. } => "identity_changed",
             Error::RolledBack(_) => "rolled_back",
             Error::ReadOnly(_) => "read_only",
