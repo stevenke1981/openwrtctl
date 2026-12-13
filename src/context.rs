@@ -1,7 +1,7 @@
-use crate::apply::{Applier, SafeApplier};
+use crate::apply::{Applier, SafeApplier, Terminal, Witness};
 use crate::config::{Config, Transport};
 use crate::error::{Error, Result};
-use crate::router::{ReadOnly, Router, http::HttpRouter, ssh::SshRouter};
+use crate::router::{ReadOnly, Router, http::HttpRouter, local::LocalRouter, ssh::SshRouter};
 use std::io::{IsTerminal, Write};
 
 /// What every command gets.
@@ -22,10 +22,17 @@ impl Ctx {
         let router: Box<dyn Router> = match config.router.transport {
             Transport::Ssh => Box::new(SshRouter::new(&config, no_input)?),
             Transport::Http => Box::new(HttpRouter::new(&config, no_input)?),
+            Transport::Local => Box::new(LocalRouter::new()),
+        };
+        // On the router itself no new connection can show that the owner still reaches it.
+        let witness = match (config.router.transport, no_input) {
+            (Transport::Local, true) => Witness::Person(None),
+            (Transport::Local, false) => Witness::Person(Some(Box::new(Terminal))),
+            _ => Witness::NewConnection,
         };
         Ok(Ctx {
             router,
-            applier: Box::new(SafeApplier),
+            applier: Box::new(SafeApplier { witness }),
             config,
             yes,
             no_input,
