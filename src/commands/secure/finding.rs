@@ -38,8 +38,10 @@ impl Finding {
             s => format!("{}:{s}", self.id),
         }
     }
+    /// Whether the finding needs the owner: a failure, a warning or an item that could not be
+    /// checked, unless it was accepted.
     pub fn counts(&self) -> bool {
-        self.status == Status::Fail && !self.accepted
+        matches!(self.status, Status::Fail | Status::Warn | Status::Skip) && !self.accepted
     }
 }
 
@@ -173,6 +175,11 @@ pub fn render(findings: &[Finding]) -> String {
         count(Status::Pass),
         findings.iter().filter(|f| f.accepted).count()
     );
+    match count(Status::Skip) {
+        0 => {}
+        1 => out += "The audit is incomplete: 1 item was not checked.\n",
+        n => out += &format!("The audit is incomplete: {n} items were not checked.\n"),
+    }
     out
 }
 

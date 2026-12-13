@@ -74,15 +74,35 @@ FILENAME == "/etc/shadow" { shadow[$1] = state($2); next }
 pub const ROOT_KEYS: &str = r#"[ -e /etc/dropbear/authorized_keys ] || exit 0
 cat /etc/dropbear/authorized_keys"#;
 
+/// Only firewall4 installs `/sbin/fw4`; it also links `/sbin/fw3` to it. The packages conflict.
+pub const FIREWALL: &str = "[ -e /sbin/fw4 ] && echo fw4; [ -e /sbin/fw3 ] && echo fw3; exit 0";
+
+/// `$1` starts the name of each file. It is random, so the content of a file cannot pose as it.
 pub const STARTUP: &str = r#"for f in /etc/rc.local /etc/crontabs/*; do
 [ -f "$f" ] || continue
-printf '==> %s\n' "$f"
+printf '%s %s\n' "$1" "$f"
 cat "$f" || exit 3
 echo
 done"#;
 
 pub fn script(text: &str) -> Exec {
     Exec::read(["sh", "-c", text, "sh"])
+}
+
+fn marker() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| Error::failed(format!("no random numbers: {e}")))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("--{hex}--"))
+}
+
+fn startup_files(router: &dyn Router) -> Result<Part<BTreeMap<String, Vec<String>>>> {
+    let marker = match marker() {
+        Ok(m) => m,
+        Err(e) => return Ok(Part::Unreadable(safe(&e.to_string()))),
+    };
+    let exec = Exec::read(["sh", "-c", STARTUP, "sh", &marker]);
+    Ok(output(router, &exec)?.parsed(|t| Ok(startup(t, &marker))))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,8 +149,10 @@ pub struct Facts {
     /// Command lines of the running services.
     pub commands: Part<BTreeMap<String, Vec<Vec<String>>>>,
     pub sockets: Part<Vec<Socket>>,
-    /// `nft list table inet fw4`
+    /// `nft list ruleset`: other tables can forward ports too.
     pub ruleset: Part<String>,
+    /// Whether the router has the old firewall, fw3 with iptables, instead of firewall4.
+    pub fw3: Part<bool>,
     pub accounts: Part<Vec<Account>>,
     /// Type and comment of each key that may sign in as root.
     pub root_keys: Part<Vec<String>>,
@@ -178,10 +200,14 @@ impl Facts {
                 other => Part::Unreadable(other.reason()),
             },
             sockets: output(router, &Exec::read(["netstat", "-lntupW"]))?.parsed(sockets),
-            ruleset: output(router, &Exec::read(["nft", "list", "table", "inet", "fw4"]))?,
+            ruleset: output(router, &Exec::read(["nft", "list", "ruleset"]))?,
+            fw3: output(router, &script(FIREWALL))?.parsed(|t| {
+                let has = |name: &str| t.lines().any(|l| l.trim() == name);
+                Ok(has("fw3") && !has("fw4"))
+            }),
             accounts: output(router, &script(ACCOUNTS))?.parsed(accounts),
             root_keys: output(router, &script(ROOT_KEYS))?.parsed(|t| Ok(keys(t))),
-            startup: output(router, &script(STARTUP))?.parsed(|t| Ok(startup(t))),
+            startup: startup_files(router)?,
             log: read_log(router)?,
         })
     }
@@ -413,11 +439,12 @@ fn keys(file: &str) -> Vec<String> {
         .collect()
 }
 
-fn startup(output: &str) -> BTreeMap<String, Vec<String>> {
+fn startup(output: &str, marker: &str) -> BTreeMap<String, Vec<String>> {
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut file = String::new();
+    let marker = format!("{marker} ");
     for line in output.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix("==> ") {
+        if let Some(name) = line.strip_prefix(&marker) {
             file = name.to_string();
         } else if !line.is_empty() && !line.starts_with('#') {
             found
@@ -495,6 +522,34 @@ mod tests {
         assert_eq!((s[3].port, s[3].program.as_str()), (546, ""));
         assert!(sockets("tcp 0 0 fe80::1234:5678:9abc 0.0.0.0:* LISTEN -").is_err());
         assert!(sockets("").is_err());
+    }
+
+    #[test]
+    fn a_file_cannot_pose_as_another() {
+        let r = FakeRouter::new().handle_exec(|e| {
+            let marker = e.argv.get(4)?.clone();
+            let ok = e.argv.get(2).map(String::as_str) == Some(STARTUP)
+                && marker.len() == 36
+                && marker != "--00000000000000000000000000000000--";
+            ok.then(|| {
+                let text = format!(
+                    "{marker} /etc/rc.local\nrun-me\n==> /etc/crontabs/root\nhidden\n\n\
+                     {marker} /etc/crontabs/root\n* * * * * job\n"
+                );
+                Ok(crate::router::ExecOutput {
+                    stdout: text.into_bytes(),
+                    ..Default::default()
+                })
+            })
+        });
+        let found = startup_files(&r).unwrap();
+        let found = found.known().unwrap();
+        assert_eq!(
+            found["/etc/rc.local"],
+            ["run-me", "==> /etc/crontabs/root", "hidden"]
+        );
+        assert_eq!(found["/etc/crontabs/root"], ["* * * * * job"]);
+        assert_ne!(marker().unwrap(), marker().unwrap());
     }
 
     #[test]

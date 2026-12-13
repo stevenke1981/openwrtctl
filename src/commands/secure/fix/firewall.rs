@@ -54,22 +54,48 @@ pub fn plan(p: &mut Plan, zones: &Zones, client: Option<IpAddr>) {
     if zones.default_forward == Policy::Accept {
         let defaults = zones.defaults_section.as_ref();
         let defaults = defaults.and_then(|n| sections.iter().find(|s| s.name == *n));
-        let keeps_internet = match zones.path(client) {
-            Path::Local { zone, .. } => rules::reachable_from(&zone, sections, installed)
-                .iter()
-                .any(|d| d == "*" || zones.is_wan(d)),
-            // Refused for that reason anyway.
-            Path::Risky(_) => true,
-        };
+        // Every zone with devices in it reaches other zones through this default, unless it has
+        // a forwarding of its own; so do local networks in no zone.
+        let (mut kept, mut cut) = (vec![], vec![]);
+        for z in zones.zones.iter().filter(|z| !zones.is_wan(&z.name)) {
+            if zones.local_networks(z).is_empty() {
+                continue;
+            }
+            let open = rules::fully_open_from(&z.name, sections, installed);
+            match open.iter().any(|d| d == "*" || zones.is_wan(d)) {
+                true => kept.push(format!("zone {}", quote(&z.name))),
+                false => cut.push(format!("zone {}", quote(&z.name))),
+            }
+        }
+        for i in zones.unzoned_locals() {
+            cut.push(format!("network {} in no zone", quote(&i.name)));
+        }
+        if let Path::Local { zone, .. } = zones.path(client)
+            && !kept.contains(&format!("zone {}", quote(&zone)))
+            && !cut.contains(&format!("zone {}", quote(&zone)))
+        {
+            cut.push(format!("zone {}", quote(&zone)));
+        }
         match defaults {
-            Some(s) if keeps_internet => {
+            Some(s) if cut.is_empty() => {
+                if p.wanted("wan-lan", "") {
+                    p.notes.push(format!(
+                        "Connections between zones need a forwarding from now on; these keep \
+                         the internet through their own: {}",
+                        kept.join(", ")
+                    ));
+                }
                 p.set("wan-lan", "", "firewall", s, "forward", Some("REJECT"));
             }
-            _ => {
-                let why = "your network would lose its internet connection: add a `forwarding` to \
-                    the wan zone first";
+            Some(_) => {
+                let why = format!(
+                    "these would lose their internet connection: {}; give each a `forwarding` to \
+                     the wan zone first",
+                    cut.join(", ")
+                );
                 p.refuse("wan-lan", "", why);
             }
+            None => p.refuse("wan-lan", "", "the settings have no `defaults` section"),
         }
     }
     let services = checks::services(p.facts);
@@ -99,11 +125,14 @@ pub fn plan(p: &mut Plan, zones: &Zones, client: Option<IpAddr>) {
                 "the rule is for every zone, so your own access may need it; limit it to one zone"
             }
             Some(_) if o.limited => "it is only open for some addresses; decide yourself",
-            Some(_) if !o.traffic.whole() && !o.traffic.only(&tcp, &[53]) => {
+            Some(_) if o.traffic.whole() => {
+                "the rule opens every port, which may carry a VPN such as OpenVPN or IPsec; \
+                 limit it to the ports it is for, or disable it yourself"
+            }
+            Some(_) if !o.traffic.only(&tcp, &[53]) => {
                 "the rule opens other ports too; remove the ports of SSH, web and DNS from it"
             }
             Some(s) => {
-                closes |= o.traffic.whole();
                 p.set(item, &o.name, "firewall", s, "enabled", Some("0"));
                 continue;
             }

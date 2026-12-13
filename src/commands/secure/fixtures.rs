@@ -1,5 +1,5 @@
 //! A router with OpenWrt's default settings for the tests of this package.
-use super::facts::{ACCOUNTS, ROOT_KEYS, STARTUP};
+use super::facts::{ACCOUNTS, FIREWALL, ROOT_KEYS, STARTUP};
 use crate::testing::FakeRouter;
 use serde_json::{Value, json};
 
@@ -69,7 +69,7 @@ pub fn interfaces() -> Value {
     ])
 }
 
-/// `nft list table inet fw4` for the settings above.
+/// `nft list ruleset` for the settings above.
 pub const RULESET: &str = r#"table inet fw4 {
 	chain input {
 		type filter hook input priority filter; policy drop;
@@ -190,15 +190,22 @@ pub fn router() -> FakeRouter {
         )
         .prints(&["netstat"], NETSTAT)
         .prints(&["nft"], RULESET)
+        .prints(&["sh", "-c", FIREWALL], "fw4\nfw3\n")
         .prints(
             &["sh", "-c", ACCOUNTS],
             "0:set:root:/bin/ash\n1:locked:daemon:/bin/false\n",
         )
         .prints(&["sh", "-c", ROOT_KEYS], "ssh-ed25519 AAAAC3 me@laptop\n")
-        .prints(
-            &["sh", "-c", STARTUP],
-            "==> /etc/rc.local\n# comment\nexit 0\n\n",
-        )
+        .handle_exec(|e| {
+            let marker = e.argv.get(4)?;
+            (e.argv.get(2).map(String::as_str) == Some(STARTUP)).then(|| {
+                let text = format!("{marker} /etc/rc.local\n# comment\nexit 0\n\n");
+                Ok(crate::router::ExecOutput {
+                    stdout: text.into_bytes(),
+                    ..Default::default()
+                })
+            })
+        })
 }
 
 pub fn service_list(dropbear: &[&str]) -> Value {

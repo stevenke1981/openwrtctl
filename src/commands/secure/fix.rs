@@ -302,7 +302,10 @@ fn wifi(p: &mut Plan, client: Option<IpAddr>) -> Result<()> {
         let usable = kind != WifiSecurity::Wep && (hex || (8..=63).contains(&key.len()));
         let encryption = s.get("encryption").unwrap_or_default().to_lowercase();
         let accounts = encryption.starts_with("wpa") && !encryption.contains("psk");
-        if !usable || accounts || !matches!(s.get("mode"), None | Some("ap")) {
+        // A key left over from before is unknown to the devices on an open network, and the
+        // network may be open on purpose.
+        let unused = kind == WifiSecurity::Open;
+        if unused || !usable || accounts || !matches!(s.get("mode"), None | Some("ap")) {
             let why = "it needs a new password, which only you can choose";
             p.refuse("wifi-encryption", &ssid, why);
             continue;

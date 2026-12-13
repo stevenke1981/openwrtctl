@@ -11,7 +11,8 @@ openwrtctl audit fix --dry-run
 openwrtctl audit fix
 ```
 
-The exit status is 1 when any item failed.
+The exit status is 1 when any item failed, warns or could not be checked (`skip`), unless you
+accepted it. The last line says how many items were not checked.
 
 ## Results
 
@@ -24,9 +25,12 @@ The exit status is 1 when any item failed.
 | `skip` | Could not be checked. This is **not** a pass; the reason is shown |
 
 An item only passes when its settings are in use. Firewall items pass only when the rules that are
-loaded (`nft list table inet fw4`) match the settings, so a stopped firewall never looks safe.
-Settings with unsaved changes do not pass either. Over the HTTP connection the running rules often
-cannot be read; the firewall items are then `skip`.
+loaded (`nft list ruleset`) match the settings, so a stopped firewall never looks safe. Rules of
+other tables that forward ports, such as those of Docker, make the firewall items `skip`: firewall4
+lets such connections through as soon as it has one port forward of its own. Settings with unsaved
+changes do not pass either. On a router with the old fw3 (iptables) firewall the running rules
+cannot be compared, so the firewall items are `skip` there. Over the HTTP connection the running rules often cannot be read; the
+firewall items are then `skip`.
 
 ## Items
 
@@ -76,12 +80,12 @@ new ones.
 | Item | Change |
 | --- | --- |
 | `wan-input`, `wan-forward` | `REJECT` |
-| `wan-lan` | the default `forward` becomes `REJECT`, when your network has its own `forwarding` to the internet |
+| `wan-lan` | the default `forward` becomes `REJECT`, when every zone with devices has its own `forwarding` to the internet and no local network is in no zone |
 | `wan-ssh`, `wan-web`, `wan-dns` | rules and forwards for only these ports are switched off, not deleted |
 | `dns-rebind` | protection on |
 | `upnp` | `secure_mode` on |
 | `web-https` | http redirects to https, when https answers |
-| `wifi-encryption` | networks with a usable password get `sae-mixed`, or `psk2` without WPA3 support |
+| `wifi-encryption` | encrypted networks with a usable password get `sae-mixed`, or `psk2` without WPA3 support |
 | `wifi-wps` | off |
 | `ssh-password` | off |
 
@@ -92,5 +96,8 @@ It never sets or changes a password or Wi-Fi key, and it refuses what your conne
 - Password sign-in over SSH is only switched off when a key is installed and the router's log proves
   that this very connection used one.
 - Wi-Fi changes need a cable.
-- Rules that also open other ports, belong to every zone or are limited to some addresses are left
-  for you to decide.
+- Rules that open every port or also other ports, belong to every zone or are limited to some
+  addresses are left for you to decide: a rule for every port may carry a VPN such as OpenVPN or
+  IPsec.
+- An open network is never encrypted, even when an old password is still in its settings: its
+  devices do not know that password, and it may be open on purpose.

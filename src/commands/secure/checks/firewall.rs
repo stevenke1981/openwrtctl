@@ -175,7 +175,15 @@ fn running(r: &mut Report) {
         }
     }
     let ruleset = match &r.facts.ruleset {
-        Part::Known(text) => Ruleset::parse(text).custom(),
+        Part::Known(text) => {
+            let rules = Ruleset::parse(text);
+            let outside = rules.outside().into_iter();
+            rules
+                .custom()
+                .into_iter()
+                .chain(outside)
+                .collect::<Vec<_>>()
+        }
         other => {
             r.skip("firewall-custom", other.reason());
             return;
@@ -183,7 +191,10 @@ fn running(r: &mut Report) {
     };
     let mut custom: Vec<String> = ruleset
         .iter()
-        .map(|c| format!("chain {}", quote(c)))
+        .map(|c| match c.starts_with("table ") {
+            true => quote(c),
+            false => format!("chain {}", quote(c)),
+        })
         .collect();
     for s in r.facts.sections("firewall", "include") {
         let path = s.get("path").unwrap_or_default();

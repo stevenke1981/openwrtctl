@@ -15,7 +15,7 @@ pub use wifi::{
 };
 
 use super::facts::{Facts, Part};
-use super::finding::{Finding, Selection, Status, accepted};
+use super::finding::{Finding, Selection, Status, accepted, quote};
 use super::running::Ruleset;
 use super::zones::Zones;
 use crate::config::Security;
@@ -49,10 +49,30 @@ pub fn run(
     releases: &dyn Fn() -> Result<Releases>,
 ) -> Vec<Finding> {
     let running = match (&facts.ruleset, zones) {
-        (Part::Known(text), Ok(z)) => match Ruleset::parse(text).verify(z, facts) {
-            Ok(()) => Running::Same,
-            Err(why) => Running::Different(why),
-        },
+        (Part::Known(text), Ok(z)) => {
+            let rules = Ruleset::parse(text);
+            let outside = rules.outside();
+            match rules.verify(z, facts) {
+                Err(_) if !rules.has_fw4() && facts.fw3 != Part::Known(false) => {
+                    Running::Unknown(match &facts.fw3 {
+                        Part::Known(_) => {
+                            "fw3 (iptables) firewall: running rules cannot be compared".into()
+                        }
+                        other => format!("which firewall the router has: {}", other.reason()),
+                    })
+                }
+                Err(why) => Running::Different(why),
+                Ok(()) if outside.is_empty() => Running::Same,
+                Ok(()) => Running::Unknown(format!(
+                    "rules outside firewall4 send connections elsewhere, in {}",
+                    outside
+                        .iter()
+                        .map(|c| quote(c))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            }
+        }
         (Part::Known(_), Err(why)) => Running::Unknown(why.clone()),
         (other, _) => Running::Unknown(other.reason()),
     };
@@ -130,7 +150,7 @@ impl Report<'_> {
         match &self.running {
             Running::Same => None,
             Running::Different(why) => Some(format!("the firewall runs with other rules: {why}")),
-            Running::Unknown(why) => Some(format!("the running rules cannot be read: {why}")),
+            Running::Unknown(why) => Some(format!("the running rules cannot be judged: {why}")),
         }
     }
     /// Whether the item already has a finding.

@@ -148,6 +148,7 @@ fn pass(ctx: &Ctx, args: &Args, world: &World) -> Result<Outcome> {
     // Before sending: a crash must not lose the events.
     store.save(&state)?;
 
+    let unknown = seen.unknown.len();
     let mut alerts = seen.conditions;
     alerts.extend(events);
     let mut pushed = Value::Null;
@@ -173,7 +174,10 @@ fn pass(ctx: &Ctx, args: &Args, world: &World) -> Result<Outcome> {
     let exit = u8::from(alerts.iter().any(|a| a.level < Level::Info));
     let mut text: String = alerts.iter().map(line).collect();
     if alerts.is_empty() {
-        text = "All clear.\n".into();
+        text = match unknown {
+            0 => "All clear.\n".into(),
+            _ => "No alerts, but not everything could be checked.\n".into(),
+        };
     }
     if before.is_none() {
         text += match args.no_update {
@@ -272,7 +276,9 @@ fn compare(
         }
         state.wan_addresses = Some(now.clone());
     }
-    sign_ins(ctx, before, seen, since, restarted, events);
+    // Without both uptimes a restart cannot be ruled out, and then the old number says nothing.
+    let unsure = seen.uptime.is_none() || before.is_some_and(|b| b.uptime.is_none());
+    sign_ins(ctx, before, seen, since, restarted || unsure, events);
     if let Some((_, last)) = seen.log {
         state.log = Some(last);
     }

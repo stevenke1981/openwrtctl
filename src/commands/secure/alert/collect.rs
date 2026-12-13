@@ -119,11 +119,15 @@ fn rest(
     seen: &mut Seen,
 ) -> Result<()> {
     let facts = &a.facts;
+    let mut skipped: Vec<&str> = vec![];
     for f in &a.findings {
         if f.status == Status::Skip {
             seen.unknown.push(format!("audit:{}", f.id));
+            if !f.accepted && !skipped.contains(&f.id) {
+                skipped.push(f.id);
+            }
         }
-        if f.counts() {
+        if f.status == Status::Fail && !f.accepted {
             let critical = f.id.starts_with("wan-")
                 || matches!(f.id, "root-password" | "firewall-running" | "accounts");
             let level = if critical {
@@ -208,6 +212,14 @@ fn rest(
             None => seen.unreadable("the settings files", "unexpected answer", &[]),
         },
         other => seen.unreadable("the settings files", &other.reason(), &[]),
+    }
+    let others = seen.unknown.iter().filter(|u| !u.starts_with("audit:"));
+    let mut missing: Vec<String> = skipped.iter().map(|s| s.to_string()).collect();
+    missing.extend(others.cloned());
+    missing.dedup();
+    if !missing.is_empty() {
+        let message = format!("not everything could be checked: {}", missing.join(", "));
+        seen.add(Level::Warning, "audit-incomplete", "", message);
     }
     Ok(())
 }
