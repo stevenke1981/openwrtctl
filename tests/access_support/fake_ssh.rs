@@ -103,11 +103,16 @@ fn main() {
     }
 }
 
+/// The programs in `bin` come first. `PATH` is set in the shell as well: Git for Windows'
+/// `bin\sh.exe` puts its own folders in front of the `PATH` it is given.
+const BIN_FIRST: &str = r#"! [ -d "$ROUTER/bin" ] || PATH=$(cd "$ROUTER/bin" && pwd):$PATH"#;
+
 fn shell(dir: &Path, args: &[String], input: &[u8]) {
     let mut path = vec![dir.join("bin")];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let script = format!("{BIN_FIRST}\n{}", args.last().unwrap());
     let mut child = Command::new("sh")
-        .args(["-c", args.last().unwrap()])
+        .args(["-c", &script])
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("SSH_CONNECTION", "192.0.2.100 50000 192.0.2.1 22")
         .env("ROUTER", dir.to_string_lossy().replace('\\', "/"))

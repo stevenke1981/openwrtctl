@@ -172,9 +172,11 @@ case $scenario in
 		is "$(grep -c '"network"' "$T/log")" 1 "reloads of network"
 		;;
 	nobody)
-		begin a1 14 "$NEW" network firewall || fail begin
+		# With network, `ready` comes 10 seconds after the start at the earliest. It must last long
+		# enough to be seen by a slow machine that runs every scenario at once.
+		begin a1 30 "$NEW" network firewall || fail begin
 		wait_for a1 ready
-		wait_for a1 rolled_back
+		wait_for a1 rolled_back 45
 		old_again
 		is "$(agent confirm a1 | cut -d' ' -f1)" rolled_back "late confirmation"
 		old_again

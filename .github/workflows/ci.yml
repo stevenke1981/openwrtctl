@@ -46,6 +46,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
+      # The router runs agent.sh with BusyBox ash and BusyBox tools, not with dash and GNU tools.
+      - name: Router scripts under BusyBox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends busybox
+          dir="$RUNNER_TEMP/busybox"
+          mkdir -p "$dir"
+          for applet in $(busybox --list); do ln -sf "$(command -v busybox)" "$dir/$applet"; done
+          OPENWRTCTL_TEST_SH="$dir/sh" cargo test --locked --lib apply::shell_tests
       - name: Release build
         run: cargo build --locked --release
