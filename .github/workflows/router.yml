@@ -56,7 +56,7 @@ jobs:
       - id: plan
         env:
           # A pull_request event has no inputs.
-          ALL: true # TEMP: all targets on the pull request
+          ALL: ${{ inputs.all-targets == true }}
         run: |
           # qemu, cpu: the qemu-user program and CPU model that run the binary for the smoke test,
           # the oldest CPU of the target's OpenWrt architectures (packaging/openwrt/arches.txt).
