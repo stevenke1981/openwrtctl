@@ -161,3 +161,83 @@ fn the_overview_shows_addresses_and_problems() {
     assert!(o.text.contains("192.0.2.1/24 fd00::1/60") && o.text.contains("down: NO_DEVICE"));
     assert_eq!(o.data["interfaces"][0]["addresses"][0], "192.0.2.1/24");
 }
+
+/// The test router as reached from `client` under the name `host`.
+struct From(FakeRouter, &'static str, &'static str);
+
+impl crate::router::Router for From {
+    fn call(&self, c: &Call) -> Result<serde_json::Value> {
+        self.0.call(c)
+    }
+    fn exec(&self, e: &crate::router::Exec) -> Result<crate::router::ExecOutput> {
+        self.0.exec(e)
+    }
+    fn session(&self) -> Result<crate::router::SessionInfo> {
+        let mut s = self.0.session()?;
+        s.client_address = Some(self.1.parse().unwrap());
+        s.host = self.2.into();
+        Ok(s)
+    }
+    fn reconnect(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn from(r: &FakeRouter, client: &'static str, host: &'static str, line: &str) -> Result<Outcome> {
+    let mut ctx = r.ctx();
+    ctx.yes = true;
+    ctx.router = Box::new(From(r.clone(), client, host));
+    let words = std::iter::once("net").chain(line.split_whitespace());
+    let cli = Cli::try_parse_from(words).map_err(|e| Error::Usage(e.to_string()))?;
+    run(&ctx, &cli.args)
+}
+
+#[test]
+fn an_interface_is_not_stopped_when_the_connection_cannot_be_told() {
+    // Link-local, or through another router: either could come in over lan.
+    // After `down`, lan is down.
+    let obedient = || {
+        let mut down = false;
+        router().handle(move |c| match (c.method.as_str(), down) {
+            ("down", _) => {
+                down = true;
+                Some(Ok(json!(null)))
+            }
+            ("dump", true) => Some(Ok(
+                json!({"interface": [{"interface": "lan", "up": false}]}),
+            )),
+            _ => None,
+        })
+    };
+    for client in ["fe80::1", "10.9.8.7"] {
+        let r = obedient();
+        let e = from(&r, client, "gw", "down lan").unwrap_err().to_string();
+        assert!(
+            e.contains("cannot be told") && e.contains("--force"),
+            "{client}: {e}"
+        );
+        // Stopping the interface whose address this connection uses always cuts it.
+        let e = from(&r, client, "192.0.2.1", "down lan --force").unwrap_err();
+        assert!(e.to_string().contains("goes through lan"), "{client}: {e}");
+        assert!(r.writes().is_empty(), "{client}");
+        from(&r, client, "gw", "down lan --force").unwrap();
+        let wanted = Call::write("network.interface", "down").arg("interface", "lan");
+        assert_eq!(r.writes(), [Sent::Call(wanted)], "{client}");
+    }
+    // A public address comes through the default route, so lan is not it.
+    let r = obedient();
+    from(&r, "203.0.113.9", "gw", "down lan").unwrap();
+    assert_eq!(r.writes().len(), 1);
+}
+
+#[test]
+fn an_unknown_connection_keeps_the_address_it_uses() {
+    let r = router();
+    for client in ["fe80::1", "10.9.8.7"] {
+        let e = from(&r, client, "192.0.2.1", "set lan --address 10.0.0.1/24").unwrap_err();
+        assert!(e.to_string().contains("takes that away"), "{client}: {e}");
+        let o = from(&r, client, "gw", "set lan --address 192.0.2.1/23").unwrap();
+        assert!(o.text.contains("cannot be told"), "{client}: {}", o.text);
+    }
+    assert_eq!(r.applied().len(), 2);
+}

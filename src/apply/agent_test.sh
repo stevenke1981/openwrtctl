@@ -295,6 +295,20 @@ case $scenario in
 		wait_for a1 rolled_back 12
 		old_again
 		;;
+	exhausted)
+		# Procd stopped restarting the watchdog: cancelling after the end restores at once.
+		begin a1 30 "$NEW" network firewall || fail begin
+		wait_for a1 active
+		rm -f "$T/procd/a1.on"
+		kill -9 "$(cat "$T/procd/a1")"
+		agent cancel a1 > /dev/null
+		is "$(st a1)" active "too early to take over"
+		echo 1 > "$T/var/run/openwrtctl/deadline"
+		up=$(cut -d. -f1 /proc/uptime)
+		[ "$up" -gt 20 ] || exit 0
+		is "$(agent cancel a1 | cut -d' ' -f1)" rolled_back "cancelled after the end"
+		old_again
+		;;
 	refused)
 		S=$T/var/run/openwrtctl
 		mkdir -p "$T/tmp/.uci" "$T/var/run/rpcd/uci-x"

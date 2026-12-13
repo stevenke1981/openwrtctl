@@ -30,6 +30,10 @@ struct State {
     confirmed_by: Option<usize>,
     never_again: bool,
     rejected: usize,
+    /// Seconds `begin` takes, e.g. to restore an abandoned change first.
+    begin_takes: u64,
+    /// The watchdog is gone, so only a cancellation restores.
+    no_watchdog: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -51,7 +55,9 @@ impl State {
         match () {
             _ if self.restarted => "none",
             _ if self.confirmed.is_some() => "committed",
-            _ if self.cancelled || self.now >= end + 10 => "rolled_back",
+            _ if self.cancelled => "rolled_back",
+            _ if self.no_watchdog => "active",
+            _ if self.now >= end + 10 => "rolled_back",
             _ if self.now >= end => "rolling_back",
             _ if self.now >= began + 12 && self.with_new != Trouble::Hangs => "ready",
             _ => "active",
@@ -99,7 +105,9 @@ impl Router for Sim {
         let mut s = self.0.lock().unwrap();
         if exec.argv[2] == BOOTSTRAP {
             assert_eq!(exec.effect, Effect::Write);
+            assert!(exec.timeout_secs >= 250, "{}", exec.timeout_secs);
             s.asked.push("begin".into());
+            s.now += s.begin_takes;
             let lost = matches!(&s.begin, Some(Err(e)) if !never_ran(e));
             if s.begin.is_none() || lost {
                 s.began = Some(s.now);
@@ -282,4 +290,52 @@ fn secrets_travel_on_stdin_and_commands_stay_short() {
         .map(|a| a.len() + 2 + 3 * a.matches('\'').count())
         .sum();
     assert!(quoted < 4000, "{quoted}");
+}
+
+#[test]
+fn nothing_is_awaited_when_nothing_was_sent() {
+    let (sim, result) = with(|s| s.begin = Some(Err(Error::NotSent("no stdin".into()))));
+    let e = result.unwrap_err();
+    assert_eq!(
+        (e.exit_code(), e.to_string().contains("restore")),
+        (6, false)
+    );
+    let s = sim.0.lock().unwrap();
+    assert_eq!(
+        (s.asked.as_slice(), s.now),
+        (["begin".to_string()].as_slice(), 0)
+    );
+}
+
+#[test]
+fn an_unexpected_status_of_the_start_is_cancelled() {
+    let (sim, result) = with(|s| {
+        s.begin = Some(Ok(ExecOutput {
+            exit: 137,
+            ..Default::default()
+        }));
+    });
+    let e = result.unwrap_err();
+    assert!(
+        e.exit_code() == 8 && e.to_string().contains("status 137"),
+        "{e}"
+    );
+    assert_eq!(count(&sim, "cancel"), 1);
+}
+
+#[test]
+fn a_slow_start_does_not_shorten_the_waiting_time() {
+    let (sim, result) = with(|s| s.begin_takes = 150);
+    result.unwrap();
+    assert_eq!(count(&sim, "confirm"), 1);
+}
+
+#[test]
+fn without_a_watchdog_a_late_cancellation_restores() {
+    let (sim, result) = with(|s| {
+        s.with_new = Trouble::Hangs;
+        s.no_watchdog = true;
+    });
+    assert_eq!(result.unwrap_err().exit_code(), 8);
+    assert_eq!(count(&sim, "cancel"), 1);
 }

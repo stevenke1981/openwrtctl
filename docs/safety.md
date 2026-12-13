@@ -38,11 +38,12 @@ removes the mounts and reloads the same services again.
 | The sign-in no longer works, or another device answers | Not confirmed and not retried; the old settings return. |
 | The router restarts or loses power before the confirmation | The mounts are gone. It starts with the old settings, which never left the flash. |
 | Power fails while the files are renamed (step 6) | Each file is completely old or completely new. A change of several files can be left half done; the settings were confirmed, and the time is a few milliseconds. |
-| The watchdog is killed | procd starts it again after a second; it continues with the same deadline. |
+| The watchdog is killed | procd starts it again after a second; it continues with the same deadline. procd stops doing so after 10 restarts within an hour; the unconfirmed settings then stay active until `openwrtctl` asks to cancel, which it does 20 seconds after the deadline while it waits, or until the next run, or a restart of the router. Both restore the old settings. |
 | The watchdog is stopped on purpose | It restores the old settings first. |
 | A service hangs while reloading | It is never confirmed. When restoring, a reload that hangs for 30 seconds is killed, because procd runs one reload at a time. If `network`, `firewall` or `dropbear` still hang after that, the router restarts. |
 | The flash is full | Checked before; if writing fails anyway, the old settings return. |
-| Two runs at the same time | The second is refused until the first is finished. A lock left by a crash does not exist: the kernel releases it. If the watchdog is gone for good, the next run restores the old settings two minutes after the deadline. |
+| Two runs at the same time | The second is refused until the first is finished. A lock left by a crash does not exist: the kernel releases it. If the watchdog is gone for good, the next run restores the old settings two minutes after the deadline, before it starts its own change. |
+| The connection could not be made, or the transport cannot send the change | Reported at once (exit status 6); nothing was sent, so there is nothing to wait for or to restore. |
 
 If `openwrtctl` cannot find out how it ended, it says so (exit status 6) and names the command that
 shows the settings. Restarting the router always ends an unconfirmed change.
@@ -66,12 +67,21 @@ A change that nobody confirms never writes to the flash.
 - A change made in LuCI is waiting for its own confirmation.
 - A file is a symbolic link, has something mounted over it, or is overridden in `/var/run/uci`.
 - The change takes away the address this connection uses, so nobody could confirm it. Add the new
-  address first, connect to it, then remove the old one.
+  address first, connect to it, then remove the old one. When it cannot be told through which
+  interface this connection comes (see `net down` below), only the address `openwrtctl` connects
+  to is checked, and the rollback covers the rest.
 
 ## What it does not protect against
 
-- **Commands outside of the settings**: `net up`, `net down`, `exec`, packages and upgrades have no
-  rollback. `net down` refuses to stop the interface this connection uses.
+- **Commands outside of the settings** have no rollback: `net up`, `net down`, `service stop`,
+  `service disable` (and the other `service` actions), `backup restore`, `exec`, writing `ubus`
+  calls, packages, upgrades and `reboot`. `backup restore` replaces the settings on flash at once.
+- **`net down`** refuses to stop the interface this connection uses. It also refuses, unless
+  `--force` is given, when that cannot be told: the computer has a link-local address (`fe80::`,
+  `169.254.`), which can be on any interface; it has a private address outside of the router's
+  networks, so it comes through another router; it connects through a tunnel or proxy on the
+  router; or the router does not say from which address. Only a public address that is in none of
+  the router's networks is taken to come through the default route.
 - **Damage that shows later**: a setting that only fails after the confirmation, such as after the
   next restart or when a lease runs out.
 - **Others at the same moment**: while a change waits, saving the same file in LuCI or with
@@ -91,6 +101,6 @@ end all processes a service has started when that service restarts, and changing
 
 ## Requirements
 
-Root access and the programs `sh`, `uci`, `ubus`, `mount`, `umount`, `flock`, `pgrep`, `cmp`, `awk`
-and `df`, which are all in a default OpenWrt image. Over HTTP the account must be allowed to run
-programs (`file exec`); without that, settings can be shown but not changed.
+Root access over SSH and the programs `sh`, `uci`, `ubus`, `mount`, `umount`, `flock`, `pgrep`,
+`cmp`, `awk` and `df`, which are all in a default OpenWrt image. The change and the script travel on
+stdin, which the HTTP API cannot pass on: over HTTP, settings can be shown but not changed.

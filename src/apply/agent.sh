@@ -204,12 +204,14 @@ watch() {
 	exit 0
 }
 
-# A session whose watchdog is gone for good.
-recover() {
+watching() { pgrep -f "agent.sh watch $1" 2>/dev/null; }
+
+# A session whose watchdog is gone for good. Stopping it with `forget` makes it restore.
+rescue() {
 	id=$(get id)
 	forget "$id"
 	n=0
-	while pids=$(pgrep -f "agent.sh watch $id" 2>/dev/null); do
+	while pids=$(watching "$id"); do
 		[ "$n" -lt 10 ] || kill -9 $pids 2>/dev/null
 		[ "$n" -lt 12 ] || break
 		n=$((n + 1))
@@ -221,7 +223,30 @@ recover() {
 		committed | rolled_back) ;;
 		*) undo "the watchdog disappeared" ;;
 	esac
+}
+
+recover() {
+	rescue
 	rm -rf "$S"
+}
+
+# Procd starts a watchdog at most 10 times an hour. When it no longer runs well after the end of
+# the waiting time, whoever cancels restores the old settings.
+cancel() {
+	ask cancel "$1"
+	end=$(get deadline)
+	[ -n "$end" ] || end=$(get start_by)
+	state
+	case $st in
+		committed | rolled_back | '') ;;
+		*)
+			if [ "$(get id)" = "$1" ] && [ "$(now)" -ge $((${end:-0} + 15)) ] &&
+				! watching "$1" > /dev/null && sleep 2 && ! watching "$1" > /dev/null && lock; then
+				rescue
+			fi
+			;;
+	esac
+	status "$1"
 }
 
 begin() {
@@ -330,7 +355,6 @@ quick=
 cmd=$1
 shift
 case $cmd in
-	begin | watch | status | confirm | finish) "$cmd" "$@" ;;
-	cancel) ask cancel "$1"; status "$1" ;;
+	begin | watch | status | confirm | finish | cancel) "$cmd" "$@" ;;
 	*) exit 2 ;;
 esac
