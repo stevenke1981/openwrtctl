@@ -39,6 +39,8 @@ armv7-unknown-linux-musleabi arm_cortex-a7 arm_cortex-a9
 armv5te-unknown-linux-musleabi arm_arm926ej-s arm_xscale arm_arm1176jzf-s_vfp
 
 # Rust mips/mipsel (tier 3, needs -Z build-std) = cpu mips32r2, +soft-float.
+# Unlike the targets above, their spec does not set crt_static_default: without
+# -C target-feature=+crt-static the binary is dynamic, and build-packages.sh refuses it.
 # OpenWrt: 24kc, 74kc and 4kec are built with -mips32r2; 24kc_24kf only adds an FPU.
 # mips_4kec is realtek/rtl838x in 24.10, which 25.12 builds as 24kc.
 # Not mips_mips32 / mipsel_mips32: plain MIPS32 (release 1) cannot run mips32r2 instructions.
