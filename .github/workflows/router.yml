@@ -49,6 +49,7 @@ jobs:
     name: plan
     runs-on: ubuntu-latest
     outputs:
+      all: ${{ steps.plan.outputs.all }}
       build: ${{ steps.plan.outputs.build }}
       install: ${{ steps.plan.outputs.install }}
     steps:
@@ -57,30 +58,34 @@ jobs:
           # A pull_request event has no inputs.
           ALL: true # TEMP: all targets on the pull request
         run: |
-          # qemu: the qemu-user program that runs the binary for the smoke test.
-          # nofpu: for the soft-float targets, a qemu CPU without an FPU; any floating point
-          # instruction then stops the program.
+          # qemu, cpu: the qemu-user program and CPU model that run the binary for the smoke test,
+          # the oldest CPU of the target's OpenWrt architectures (packaging/openwrt/arches.txt).
+          # softfloat: also checked for floating point instructions, and run on a CPU without FPU.
           # nightly: tier 3, std is built from source.
           build='[
-            {"target":"x86_64-unknown-linux-musl","qemu":"x86_64","nofpu":"","nightly":false},
-            {"target":"aarch64-unknown-linux-musl","qemu":"aarch64","nofpu":"","nightly":false},
-            {"target":"armv7-unknown-linux-musleabihf","qemu":"arm","nofpu":"","nightly":false},
-            {"target":"armv7-unknown-linux-musleabi","qemu":"arm","nofpu":"cortex-a9,vfp=off,neon=off","nightly":false},
-            {"target":"mips-unknown-linux-musl","qemu":"mips","nofpu":"24Kc","nightly":true},
-            {"target":"mipsel-unknown-linux-musl","qemu":"mipsel","nofpu":"24Kc","nightly":true}
+            {"target":"x86_64-unknown-linux-musl","qemu":"x86_64","cpu":"qemu64","softfloat":false,"nightly":false},
+            {"target":"i586-unknown-linux-musl","qemu":"i386","cpu":"pentium","softfloat":false,"nightly":false},
+            {"target":"aarch64-unknown-linux-musl","qemu":"aarch64","cpu":"cortex-a53","softfloat":false,"nightly":false},
+            {"target":"armv7-unknown-linux-musleabihf","qemu":"arm","cpu":"cortex-a9","softfloat":false,"nightly":false},
+            {"target":"armv7-unknown-linux-musleabi","qemu":"arm","cpu":"cortex-a9,vfp=off,neon=off","softfloat":true,"nightly":false},
+            {"target":"armv5te-unknown-linux-musleabi","qemu":"arm","cpu":"arm926,vfp=off","softfloat":true,"nightly":false},
+            {"target":"mips-unknown-linux-musl","qemu":"mips","cpu":"24Kc","softfloat":true,"nightly":true},
+            {"target":"mipsel-unknown-linux-musl","qemu":"mipsel","cpu":"24Kc","softfloat":true,"nightly":true}
           ]'
-          # Images from https://hub.docker.com/r/openwrt/rootfs (built by github.com/openwrt/docker).
-          # 24.10 has opkg, 25.12 has apk. platform is what the image's manifest names.
+          # Images from https://hub.docker.com/r/openwrt/rootfs (built by github.com/openwrt/docker),
+          # pinned by digest. 24.10 has opkg, 25.12 has apk. platform is what the image's manifest
+          # names; arch is the OpenWrt package architecture of the image.
           install='[
-            {"image":"openwrt/rootfs:x86-64-24.10.8","format":"ipk","target":"x86_64-unknown-linux-musl","platform":"linux/amd64"},
-            {"image":"openwrt/rootfs:x86-64-25.12.6","format":"apk","target":"x86_64-unknown-linux-musl","platform":"linux/amd64"},
-            {"image":"openwrt/rootfs:armsr-armv8-24.10.8","format":"ipk","target":"aarch64-unknown-linux-musl","platform":"linux/aarch64_generic"},
-            {"image":"openwrt/rootfs:armsr-armv8-25.12.6","format":"apk","target":"aarch64-unknown-linux-musl","platform":"linux/aarch64_generic"}
+            {"image":"openwrt/rootfs:x86-64-24.10.8@sha256:9972a4b4747cd136abd597475d7b88c51a49fd849d0d53f069a2f4bf446061b9","format":"ipk","arch":"x86_64","target":"x86_64-unknown-linux-musl","platform":"linux/amd64"},
+            {"image":"openwrt/rootfs:x86-64-25.12.6@sha256:14401c04218c2e0da0448f099710ada2460636a92395f353351cc616cf3f67af","format":"apk","arch":"x86_64","target":"x86_64-unknown-linux-musl","platform":"linux/amd64"},
+            {"image":"openwrt/rootfs:armsr-armv8-24.10.8@sha256:dbe092b7f10824b858e0f6a4501f572e15c5c8739b2815010fbc2868870ea60a","format":"ipk","arch":"aarch64_generic","target":"aarch64-unknown-linux-musl","platform":"linux/aarch64_generic"},
+            {"image":"openwrt/rootfs:armsr-armv8-25.12.6@sha256:22f13387da208c0fb4150c41f3ec12e34cc5994a0717a49e50aa9f9ae6cb5e7b","format":"apk","arch":"aarch64_generic","target":"aarch64-unknown-linux-musl","platform":"linux/aarch64_generic"}
           ]'
           if [ "$ALL" != true ]; then
             build=$(jq -c '[.[] | select(.target == "x86_64-unknown-linux-musl" or .target == "mipsel-unknown-linux-musl")]' <<<"$build")
             install=$(jq -c '[.[] | select(.target == "x86_64-unknown-linux-musl")]' <<<"$install")
           fi
+          echo "all=$ALL" >> "$GITHUB_OUTPUT"
           echo "build=$(jq -c '{include: .}' <<<"$build")" >> "$GITHUB_OUTPUT"
           echo "install=$(jq -c '{include: .}' <<<"$install")" >> "$GITHUB_OUTPUT"
 
@@ -137,7 +142,8 @@ jobs:
       - name: Check the binary
         env:
           QEMU: qemu-${{ matrix.qemu }}
-          NOFPU: ${{ matrix.nofpu }}
+          CPU: ${{ matrix.cpu }}
+          SOFTFLOAT: ${{ matrix.softfloat }}
         run: |
           bin="target/$TARGET/router/openwrtctl"
           file "$bin"
@@ -151,7 +157,7 @@ jobs:
               readelf -A "$bin" | tee "$RUNNER_TEMP/attrs.txt"
               grep -q 'FP ABI: *Soft float' "$RUNNER_TEMP/attrs.txt" || { echo "::error::$TARGET: not soft-float"; exit 1; }
               ;;
-            armv7*musleabi)
+            arm*musleabi)
               readelf -A "$bin" | tee "$RUNNER_TEMP/attrs.txt"
               if grep -q 'Tag_ABI_VFP_args: VFP registers' "$RUNNER_TEMP/attrs.txt"; then
                 echo "::error::$TARGET: hard-float calling convention"; exit 1
@@ -159,9 +165,9 @@ jobs:
               ;;
           esac
           file "$(command -v "$QEMU")"
-          "$QEMU" "$bin" --version
-          if [ -n "$NOFPU" ]; then
-            # Floating point instructions in the code, and a run on a CPU without an FPU.
+          "$QEMU" -cpu "$CPU" "$bin" --version
+          if [ "$SOFTFLOAT" = true ]; then
+            # Floating point instructions in the code (the run above was on a CPU without FPU).
             objdump="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
             "$objdump" -d --no-show-raw-insn "$bin" > "$RUNNER_TEMP/disasm.txt"
             case "$TARGET" in
@@ -170,7 +176,6 @@ jobs:
             esac
             awk -F'\t' 'NF >= 2 {print $2}' "$RUNNER_TEMP/disasm.txt" | grep -E "$fp" | sort | uniq -c | sort -rn | head -20 || true
             echo "floating point instructions: $(awk -F'\t' 'NF >= 2 {print $2}' "$RUNNER_TEMP/disasm.txt" | grep -cE "$fp" || true)"
-            "$QEMU" -cpu "$NOFPU" "$bin" --version
           fi
           size=$(stat -c %s "$bin")
           echo "$TARGET: $size bytes"
@@ -183,3 +188,119 @@ jobs:
           name: router-bin-${{ matrix.target }}
           path: out/openwrtctl
           if-no-files-found: error
+
+  package:
+    name: packages
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: router-bin-*
+          path: bins
+      # apk-tools v3 for the .apk packages, built from source (it also installs fakeroot).
+      - name: Get apk-tools
+        run: |
+          apk=$(packaging/openwrt/get-apk-tools.sh "$RUNNER_TEMP/apk-tools")
+          echo "APK=$apk" >> "$GITHUB_ENV"
+      - name: Build the packages
+        env:
+          ALL: ${{ needs.plan.outputs.all }}
+          INSTALL: ${{ needs.plan.outputs.install }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ "$GITHUB_REF" == refs/tags/* ]] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml"
+            exit 1
+          fi
+          # The install test upgrades from release 1 to release 2 of the same build.
+          test_arches=$(jq -r '.include[].arch' <<<"$INSTALL" | sort -u)
+          arches_txt=packaging/openwrt/arches.txt
+          dups=$(sed 's/#.*//' "$arches_txt" | awk 'NF > 1 { for (i = 2; i <= NF; i++) print $i }' | sort | uniq -d)
+          [ -z "$dups" ] || { echo "::error::$arches_txt lists an architecture twice: $dups"; exit 1; }
+          built=$(ls bins | sed 's/^router-bin-//')
+          listed=$(sed 's/#.*//' "$arches_txt" | awk 'NF > 1 { print $1 }')
+          for target in $built; do
+            grep -qxF "$target" <<<"$listed" || { echo "::error::$target is built but not in $arches_txt"; exit 1; }
+          done
+          while read -r target arches; do
+            if ! grep -qxF "$target" <<<"$built"; then
+              if [ "$ALL" = true ]; then
+                echo "::error::$arches_txt lists $target, which router.yml does not build"
+                exit 1
+              fi
+              echo "not built in this run: $target"
+              continue
+            fi
+            bin="bins/router-bin-$target/openwrtctl"
+            chmod +x "$bin"
+            args=()
+            for arch in $arches; do args+=(--arch "$arch"); done
+            echo "::group::$target: $arches"
+            packaging/openwrt/build-packages.sh --binary "$bin" --version "$version" --release 1 \
+              "${args[@]}" --format both --out dist
+            for arch in $arches; do
+              if grep -qxF "$arch" <<<"$test_arches"; then
+                packaging/openwrt/build-packages.sh --binary "$bin" --version "$version" --release 2 \
+                  --arch "$arch" --format both --out test-packages
+              fi
+            done
+            echo "::endgroup::"
+          done < <(sed 's/#.*//' "$arches_txt" | awk 'NF > 1')
+          ls -l dist test-packages
+          (cd dist && sha256sum -- *)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: router-packages
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: router-test-packages
+          path: test-packages/*
+          if-no-files-found: error
+
+  install:
+    name: install ${{ matrix.format }} on ${{ matrix.arch }} (${{ matrix.image }})
+    needs: [plan, package]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.install) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: router-packages
+          path: pkgs/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: router-test-packages
+          path: pkgs/test
+      # A foreign image's programs run under qemu-user through binfmt_misc, as in
+      # github.com/openwrt/docker's own smoke test of its images.
+      - name: Install qemu
+        if: matrix.platform != 'linux/amd64'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user-binfmt
+          ls /proc/sys/fs/binfmt_misc/
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
+      - name: Install, upgrade and remove
+        env:
+          IMAGE: ${{ matrix.image }}
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          FORMAT: ${{ matrix.format }}
+        run: |
+          old=$(ls pkgs/release/*-r1_"$ARCH.$FORMAT")
+          new=$(ls pkgs/test/*-r2_"$ARCH.$FORMAT")
+          echo "old: $old"
+          echo "new: $new"
+          docker run --rm --platform "$PLATFORM" -v "$PWD:/w" -w /w "$IMAGE" \
+            sh packaging/openwrt/test-install.sh "$old" "$new"
