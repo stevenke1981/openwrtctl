@@ -35,10 +35,15 @@ openwrtctl 的每個部分都只針對模擬路由器（預先寫好的 ubus 回
 
 ## 安裝
 
+Windows、Linux 與 macOS 的現成程式放在
+[發行頁面](https://github.com/stevenke1981/openwrtctl/releases/latest)：解壓縮後把 `openwrtctl` 放到 `PATH` 中的資料夾即可。
+
+若要自己編譯：
+
 需要較新的 Rust 穩定版工具鏈（Rust 1.95 以上）。
 
 ```
-git clone <本儲存庫>
+git clone https://github.com/stevenke1981/openwrtctl.git
 cd openwrtctl
 cargo install --path .
 ```

@@ -40,10 +40,16 @@ physically. Please report what does not match your router.
 
 ## Install
 
+Ready-made programs for Windows, Linux and macOS are on the
+[releases page](https://github.com/stevenke1981/openwrtctl/releases/latest): unpack the archive and
+put `openwrtctl` on your `PATH`.
+
+To build it yourself instead:
+
 You need a recent stable Rust toolchain (Rust 1.95 or newer).
 
 ```
-git clone <this repository>
+git clone https://github.com/stevenke1981/openwrtctl.git
 cd openwrtctl
 cargo install --path .
 ```

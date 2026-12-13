@@ -5,6 +5,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-13
+
 ### Added
 
 - `openwrtctl mcp`: a Model Context Protocol server on stdio (protocol versions 2025-06-18 and
