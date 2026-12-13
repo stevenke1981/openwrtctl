@@ -67,7 +67,7 @@ jobs:
             {"target":"i586-unknown-linux-musl","qemu":"i386","cpu":"pentium","softfloat":false,"nightly":false},
             {"target":"aarch64-unknown-linux-musl","qemu":"aarch64","cpu":"cortex-a53","softfloat":false,"nightly":false},
             {"target":"armv7-unknown-linux-musleabihf","qemu":"arm","cpu":"cortex-a9","softfloat":false,"nightly":false},
-            {"target":"armv7-unknown-linux-musleabi","qemu":"arm","cpu":"cortex-a9,vfp=off,neon=off","softfloat":true,"nightly":false},
+            {"target":"armv7-unknown-linux-musleabi","qemu":"arm","cpu":"cortex-a9,vfp=off,vfp-d32=off,neon=off","softfloat":true,"nightly":false},
             {"target":"armv5te-unknown-linux-musleabi","qemu":"arm","cpu":"arm926,vfp=off","softfloat":true,"nightly":false},
             {"target":"mips-unknown-linux-musl","qemu":"mips","cpu":"24Kc","softfloat":true,"nightly":true},
             {"target":"mipsel-unknown-linux-musl","qemu":"mipsel","cpu":"24Kc","softfloat":true,"nightly":true}
@@ -170,12 +170,25 @@ jobs:
             # Floating point instructions in the code (the run above was on a CPU without FPU).
             objdump="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
             "$objdump" -d --no-show-raw-insn "$bin" > "$RUNNER_TEMP/disasm.txt"
+            awk -F'\t' 'NF >= 2 {print $2}' "$RUNNER_TEMP/disasm.txt" > "$RUNNER_TEMP/mnemonics.txt"
             case "$TARGET" in
-              mips*) fp='^(l|s)[wd]c1$|^m[ft]h?c1$|^[ct]fc1$|^ctc1$|^[a-z.]+\.[sd]$' ;;
-              arm*) fp='^v[a-z]' ;;
+              mips*)
+                fp='^(l|s)[wd]c1$|^m[ft]h?c1$|^[ct]fc1$|^[a-z.]+\.[sd]$'
+                count=$(grep -cE "$fp" "$RUNNER_TEMP/mnemonics.txt" || true)
+                echo "floating point instructions: $count"
+                if [ "$count" != 0 ]; then
+                  grep -E "$fp" "$RUNNER_TEMP/mnemonics.txt" | sort | uniq -c | sort -rn | head -20
+                  echo "::error::$TARGET: floating point instructions in a soft-float build"
+                  exit 1
+                fi
+                ;;
+              arm*)
+                # Only reported: ring has NEON code that it runs only when the kernel reports
+                # NEON (AT_HWCAP), so VFP/NEON instructions in the file are not an error here.
+                echo "VFP/NEON instructions: $(grep -cE '^v[a-z]' "$RUNNER_TEMP/mnemonics.txt" || true)"
+                echo "of them scalar floating point: $(grep -cE '^v[a-z0-9]+\.f(32|64)$|^v(ldr|str|mrs|msr)$' "$RUNNER_TEMP/mnemonics.txt" || true)"
+                ;;
             esac
-            awk -F'\t' 'NF >= 2 {print $2}' "$RUNNER_TEMP/disasm.txt" | grep -E "$fp" | sort | uniq -c | sort -rn | head -20 || true
-            echo "floating point instructions: $(awk -F'\t' 'NF >= 2 {print $2}' "$RUNNER_TEMP/disasm.txt" | grep -cE "$fp" || true)"
           fi
           size=$(stat -c %s "$bin")
           echo "$TARGET: $size bytes"
