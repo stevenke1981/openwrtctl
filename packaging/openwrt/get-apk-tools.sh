@@ -5,7 +5,7 @@
 #   APK=$(packaging/openwrt/get-apk-tools.sh [DIR])
 #
 # DIR keeps the source and the build (default: ~/.cache/openwrtctl/apk-tools-VERSION); a second
-# run reuses it. Linux only (tested on Ubuntu). Missing build tools are installed with apt-get,
+# run reuses it. Linux only, written for Ubuntu. Missing build tools are installed with apt-get,
 # through sudo unless root; fakeroot is installed too, because build-packages.sh needs it.
 set -euo pipefail
 
@@ -55,7 +55,9 @@ if [ ${#missing[@]} -gt 0 ]; then
 	[ "$(id -u)" = 0 ] || sudo=(sudo)
 	log "installing ${missing[*]}"
 	"${sudo[@]}" apt-get update -qq >&2
-	DEBIAN_FRONTEND=noninteractive "${sudo[@]}" apt-get install -y -qq --no-install-recommends "${missing[@]}" >&2
+	# env, because sudo does not pass the caller's environment on.
+	"${sudo[@]}" env DEBIAN_FRONTEND=noninteractive \
+		apt-get install -y -qq --no-install-recommends "${missing[@]}" >&2
 fi
 meson=(meson)
 if ! meson_ok; then
