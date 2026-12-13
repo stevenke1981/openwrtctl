@@ -148,9 +148,15 @@ fn setup_that_cannot_sign_in_saves_nothing() {
 fn setup_tells_everything_that_is_missing() {
     let ssh = FakeSsh::new("");
     let ran = run(&ssh, &["--json", "setup", "--http", "--keyring"]);
-    assert_eq!(ran.exit, 3, "{}", ran.err);
-    let missing = &ran.json()["error"]["missing"];
-    assert_eq!(missing, &serde_json::json!(["host", "password"]));
+    if cfg!(feature = "keyring") {
+        assert_eq!(ran.exit, 3, "{}", ran.err);
+        let missing = &ran.json()["error"]["missing"];
+        assert_eq!(missing, &serde_json::json!(["host", "password"]));
+    } else {
+        // The router builds have no credential store: --keyring is refused before anything else.
+        assert_eq!(ran.exit, 2, "{}", ran.err);
+        assert!(ran.err.contains("credential store"), "{}", ran.err);
+    }
 }
 
 #[test]
