@@ -13,6 +13,9 @@ pub struct Config {
     pub http: Http,
     pub security: Security,
     pub alert: Alert,
+    /// The file this was read from, or would be written to.
+    #[serde(skip)]
+    pub file: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -182,6 +185,13 @@ impl Config {
     }
     /// Reads `path`, `$OPENWRTCTL_CONFIG` or the default file. Only the default one may be missing.
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        Self::read(path, false)
+    }
+    /// For commands that create the file: any of them may be missing.
+    pub fn load_or_new(path: Option<&Path>) -> Result<Self> {
+        Self::read(path, true)
+    }
+    fn read(path: Option<&Path>, may_be_missing: bool) -> Result<Self> {
         let explicit = path
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("OPENWRTCTL_CONFIG").map(PathBuf::from));
@@ -189,14 +199,65 @@ impl Config {
             Some(p) => p.clone(),
             None => default_file()?,
         };
-        match std::fs::read_to_string(&file) {
-            Ok(text) => Self::parse(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
-                Ok(Self::default())
+        let config = match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                Self::parse(&text).map_err(|e| Error::Usage(format!("{}: {e}", file.display())))?
             }
-            Err(e) => Err(Error::Usage(format!("cannot read {}: {e}", file.display()))),
-        }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && (explicit.is_none() || may_be_missing) =>
+            {
+                Self::default()
+            }
+            Err(e) => return Err(Error::Usage(format!("cannot read {}: {e}", file.display()))),
+        };
+        Ok(Config { file, ..config })
     }
+}
+
+/// `~/` at the start of a path is the home folder.
+pub fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), directories::BaseDirs::new()) {
+        (Some(rest), Some(dirs)) => dirs.home_dir().join(rest),
+        _ => path.into(),
+    }
+}
+
+/// Creates a folder that only this user can enter.
+pub fn create_private_folder(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Replaces a file as a whole: a crash leaves the old or the new one. Only this user can read it.
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    // Keep a symbolic link (dotfiles) and replace the file it points to.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let failed = |e: std::io::Error| Error::failed(format!("cannot write {}: {e}", path.display()));
+    if let Some(dir) = path.parent().filter(|d| *d != Path::new("")) {
+        create_private_folder(dir).map_err(failed)?;
+    }
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|e| Error::failed(format!("no random numbers: {e}")))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let unique = u64::from_ne_bytes(random);
+    let temporary = path.with_file_name(format!(".{name}.{unique:016x}"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&temporary)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written.map_err(failed)
 }
 
 fn dirs() -> Result<directories::ProjectDirs> {

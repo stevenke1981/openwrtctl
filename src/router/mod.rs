@@ -1,11 +1,18 @@
 //! The router as the commands see it.
 
 pub mod http;
+pub mod process;
+pub mod remote;
+pub mod secrets;
 pub mod ssh;
+mod ssh_error;
+pub mod ssh_target;
+pub mod tls;
 
 use crate::error::{Error, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// Whether something changes the router. Stated at every call site, so that a read-only
 /// connection (`--dry-run`, MCP) can refuse writes no matter which command sends them.
@@ -134,12 +141,73 @@ pub struct SessionInfo {
 pub trait Router: Send + Sync {
     /// Sends one ubus call and returns its data (`null` when there is none).
     fn call(&self, call: &Call) -> Result<Value>;
+    /// Several calls in order, each with its own result. Over SSH a group of reads needs only one
+    /// connection, so prefer this for anything that reads more than two things.
+    fn calls(&self, calls: &[Call]) -> Vec<Result<Value>> {
+        calls.iter().map(|c| self.call(c)).collect()
+    }
     /// Runs a program. `Err` only when it could not be run; its exit status is in the output.
     fn exec(&self, exec: &Exec) -> Result<ExecOutput>;
+    /// The ubus objects that match `pattern` (a name, or a prefix and `*`) with their methods:
+    /// `{"METHOD": {"ARGUMENT": "string"}}`. Empty when there is none.
+    fn objects(&self, pattern: &str) -> Result<BTreeMap<String, Value>> {
+        objects_over_exec(self, pattern)
+    }
     fn session(&self) -> Result<SessionInfo>;
     /// Drops the connection and proves that a completely new one works. Used to check that a
     /// network or firewall change did not lock us out.
     fn reconnect(&self) -> Result<()>;
+}
+
+fn objects_over_exec<R: Router + ?Sized>(
+    router: &R,
+    pattern: &str,
+) -> Result<BTreeMap<String, Value>> {
+    if pattern.starts_with('-') {
+        return Err(Error::Usage(format!("{pattern:?} is not a ubus object")));
+    }
+    let mut argv = vec!["ubus", "-v", "list"];
+    if pattern != "*" {
+        argv.push(pattern);
+    }
+    let out = router.exec(&Exec::read(argv))?;
+    // ubus status 4: no such object. Other programs' 4 cannot get here.
+    if out.exit == 4 {
+        return Ok(BTreeMap::new());
+    }
+    let text = out.ok("ubus list")?.text();
+    let mut objects = BTreeMap::new();
+    let mut current = None::<String>;
+    for line in text.lines() {
+        if let Some((name, _)) = line.strip_prefix('\'').and_then(|l| l.split_once('\'')) {
+            objects.insert(name.to_string(), Value::Object(Map::new()));
+            current = Some(name.to_string());
+        } else if let Some(Value::Object(methods)) =
+            current.as_ref().and_then(|name| objects.get_mut(name))
+            && let Ok(Value::Object(found)) =
+                serde_json::from_str::<Value>(&format!("{{{}}}", line.trim()))
+        {
+            methods.extend(
+                found
+                    .into_iter()
+                    .map(|(name, args)| (name, type_names(args))),
+            );
+        }
+    }
+    Ok(objects)
+}
+
+/// `ubus list` and the HTTP API name the types differently.
+fn type_names(mut args: Value) -> Value {
+    for (_, kind) in args.as_object_mut().into_iter().flatten() {
+        let name = match kind.as_str().unwrap_or_default() {
+            "Integer" => "number".to_string(),
+            "Table" => "object".to_string(),
+            other => other.trim_matches(['(', ')']).to_lowercase(),
+        };
+        *kind = Value::from(name);
+    }
+    args
 }
 
 /// Lets only reads through.
@@ -151,6 +219,15 @@ impl<R: Router> Router for ReadOnly<R> {
             Effect::Read => self.0.call(call),
             Effect::Write => Err(Error::ReadOnly(call.label())),
         }
+    }
+    fn calls(&self, calls: &[Call]) -> Vec<Result<Value>> {
+        if calls.iter().all(|c| c.effect == Effect::Read) {
+            return self.0.calls(calls);
+        }
+        calls.iter().map(|c| self.call(c)).collect()
+    }
+    fn objects(&self, pattern: &str) -> Result<BTreeMap<String, Value>> {
+        self.0.objects(pattern)
     }
     fn exec(&self, exec: &Exec) -> Result<ExecOutput> {
         match exec.effect {
@@ -170,6 +247,12 @@ impl<R: Router + ?Sized> Router for Box<R> {
     fn call(&self, call: &Call) -> Result<Value> {
         (**self).call(call)
     }
+    fn calls(&self, calls: &[Call]) -> Vec<Result<Value>> {
+        (**self).calls(calls)
+    }
+    fn objects(&self, pattern: &str) -> Result<BTreeMap<String, Value>> {
+        (**self).objects(pattern)
+    }
     fn exec(&self, exec: &Exec) -> Result<ExecOutput> {
         (**self).exec(exec)
     }
@@ -178,5 +261,40 @@ impl<R: Router + ?Sized> Router for Box<R> {
     }
     fn reconnect(&self) -> Result<()> {
         (**self).reconnect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::FakeRouter;
+    use serde_json::json;
+
+    #[test]
+    fn objects_come_from_the_list_program() {
+        let list = "'system' @1b2c\n\t\"board\":{}\n\t\"watchdog\":{\"frequency\":\"Integer\",\"stop\":\"Boolean\",\"x\":\"(unknown)\"}\n'empty' @2\n";
+        let router = FakeRouter::new().prints(&["ubus", "-v", "list"], list);
+        let found = router.objects("*").unwrap();
+        assert_eq!(
+            json!(found),
+            json!({
+                "system": {
+                    "board": {},
+                    "watchdog": {"frequency": "number", "stop": "boolean", "x": "unknown"},
+                },
+                "empty": {},
+            })
+        );
+        assert!(router.objects("-s").is_err());
+    }
+
+    #[test]
+    fn a_read_only_group_refuses_just_the_writes() {
+        let router = FakeRouter::new().on("a", "get", json!(1));
+        let guarded = ReadOnly(router.clone());
+        let out = guarded.calls(&[Call::read("a", "get"), Call::write("a", "set")]);
+        assert_eq!(out[0].as_ref().unwrap(), &json!(1));
+        assert!(matches!(out[1], Err(Error::ReadOnly(_))));
+        assert_eq!(router.writes(), []);
     }
 }
