@@ -1,15 +1,29 @@
 # Configuration
 
-Start with one of these. Both test the connection first and save only what worked:
+Start with one of these. They test the connection first and save only what worked:
 
 ```console
 $ openwrtctl setup 192.0.2.1                    # SSH with your own key (recommended)
 $ openwrtctl setup 192.0.2.1 --http --keyring   # HTTP API with a password
+$ openwrtctl setup --local                      # on the router itself, see below
 ```
 
 `openwrtctl doctor` checks every step of the connection and says what to do about a problem.
-`openwrtctl config path` prints where the file is, `config show` the settings in use, `config init`
+`openwrtctl config path` prints which file is used, `config show` the settings in use, `config init`
 writes a file with every key and its default value.
+
+## Which file
+
+1. `--config FILE`, else
+2. `$OPENWRTCTL_CONFIG`, else
+3. your own file (`config path` shows where; on Linux `~/.config/openwrtctl/config.toml`), else,
+   only on Linux and other Unix systems,
+4. the system-wide file `/etc/openwrtctl/config.toml`. The OpenWrt packages of openwrtctl install
+   it with `transport = "local"`.
+
+Only one file is read; nothing is merged. `setup` and `config init` always write your own file (or
+the one given with `--config`), which then replaces the system-wide one for you. `setup` starts it
+as a copy of the system-wide file, so that its other settings stay.
 
 | Variable | Meaning |
 |---|---|
@@ -25,8 +39,8 @@ The file is TOML. Every key is optional; an unknown key is an error.
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | `"openwrt"` | Label in alerts |
-| `host` | `""` | Address or host name; with `ssh` also an alias from `~/.ssh/config` |
-| `transport` | `"ssh"` | `"ssh"` or `"http"` |
+| `host` | `""` | Address or host name; with `ssh` also an alias from `~/.ssh/config`. Not used with `local` |
+| `transport` | `"ssh"` | `"ssh"`, `"http"` or `"local"` |
 | `connect_timeout_secs` | `5` | Limit for opening a connection |
 
 ## `[ssh]`
@@ -100,6 +114,41 @@ What SSH can do and HTTP cannot:
   Even then there is no standard input, output ends at 256 KiB and must be text.
 - Send requests over 64 KiB or wait longer than uhttpd's `script_timeout` (60 seconds).
 - Tell which address this computer has from the router's point of view.
+
+## On the router itself: `local`
+
+With `transport = "local"`, openwrtctl runs on the OpenWrt router and gives its commands to the
+router's own `/bin/sh`, exactly as it would over SSH, but without a connection, a host key or a
+password. Use it from an SSH session on the router, from cron, or as an MCP server there.
+
+- It works only on OpenWrt: `/etc/openwrt_release` must exist. Elsewhere (also on Windows) a
+  command that needs the router says so and ends with exit status 2; commands that collect several
+  things, such as `status`, say it for each of them and end with 1.
+- Run it as root: the settings and most ubus calls need root. `openwrtctl doctor` checks this, the
+  `ubus` program and the `ucode` modules.
+- Secrets travel as over SSH: through `ucode` on its standard input, never as arguments (see
+  above).
+- `trust` has nothing to do. `whoami` shows the user, the router's host name and no client address.
+- **Changes that can cut access need you.** On the router a "new connection" always works, so it
+  proves nothing. A change of anything but `system` and `luci` settings waits up to 180 seconds
+  until you have tried a new connection of your own and typed `yes`; anything else brings the old
+  settings back. Without a terminal, or with `--no-input`, such changes are refused before anything
+  is sent (exit status 3); `--yes` does not answer this question. See [safety.md](safety.md).
+- `reboot` and `upgrade install` end openwrtctl as well. They say so and do not wait for the router
+  to come back; check afterwards with `openwrtctl status` or `openwrtctl upgrade check`.
+- `upgrade install` keeps the image in openwrtctl's memory and once more in `/tmp`, which is memory
+  too: it checks before a download that the router has room for both and lets go of its own copy
+  before sysupgrade runs. A FILE that is already in `/tmp` is a third copy. The backup it saves
+  first is on the router, and the upgrade does not keep it; copy it elsewhere when it asks.
+- `service stop dropbear` needs `--force`, and restarting it can end the SSH session that runs
+  openwrtctl. `pkg remove` keeps `ucode`, its modules and `openwrtctl` itself.
+- The router's programs get openwrtctl's environment without `OPENWRTCTL_PASSWORD`, and no
+  terminal: their input is empty, and they run in a process group of their own, so that Ctrl-C
+  stops openwrtctl but not a change it is handing over. A program run with `exec` that opens
+  `/dev/tty` to ask something (such as `passwd`) is therefore stopped by the system until the time
+  limit ends it; give such a program its input on stdin, or run it yourself.
+- Connecting with `ssh` from the router to itself (`setup 127.0.0.1`) works, but changes that can
+  cut access then also wait for you, as with `local`, and `setup` points to `setup --local`.
 
 ## `[security]`
 

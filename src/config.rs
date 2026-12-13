@@ -13,9 +13,22 @@ pub struct Config {
     pub http: Http,
     pub security: Security,
     pub alert: Alert,
-    /// The file this was read from, or would be written to.
+    /// The file this was read from, or would be written to: the one given, else the user's own.
     #[serde(skip)]
     pub file: PathBuf,
+    /// The system-wide file, when this was read from it because the user has no file. Writing
+    /// still goes to `file`.
+    #[serde(skip)]
+    pub system: Option<PathBuf>,
+}
+
+/// Read when neither `--config`, `$OPENWRTCTL_CONFIG` nor the user's own file exists. The OpenWrt
+/// packages install it with `transport = "local"`.
+pub const SYSTEM_FILE: &str = "/etc/openwrtctl/config.toml";
+
+/// Only Unix systems have it.
+fn system_file() -> Option<&'static Path> {
+    cfg!(unix).then(|| Path::new(SYSTEM_FILE))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -26,6 +39,8 @@ pub enum Transport {
     Ssh,
     /// The ubus HTTP API of LuCI. Limited to what the router's rpcd rules allow.
     Http,
+    /// openwrtctl runs on the router itself and uses its `sh`. No host is needed.
+    Local,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,35 +198,98 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         toml::from_str(text).map_err(|e| parse_error(text, &e))
     }
-    /// Reads `path`, `$OPENWRTCTL_CONFIG` or the default file. Only the default one may be missing.
+    /// Reads `path`, `$OPENWRTCTL_CONFIG` or the default file. Only the default one may be
+    /// missing; then the system-wide file is read, if there is one.
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        Self::read(path, false)
+        Self::read(path, false, system_file())
     }
     /// For commands that create the file: any of them may be missing.
     pub fn load_or_new(path: Option<&Path>) -> Result<Self> {
-        Self::read(path, true)
+        Self::read(path, true, system_file())
     }
-    fn read(path: Option<&Path>, may_be_missing: bool) -> Result<Self> {
+    fn read(path: Option<&Path>, may_be_missing: bool, system: Option<&Path>) -> Result<Self> {
         let explicit = path
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("OPENWRTCTL_CONFIG").map(PathBuf::from));
+        Self::read_from(explicit, default_file(), may_be_missing, system)
+    }
+    /// `user`: the user's own file, or why there is none.
+    fn read_from(
+        explicit: Option<PathBuf>,
+        user: Result<PathBuf>,
+        may_be_missing: bool,
+        system: Option<&Path>,
+    ) -> Result<Self> {
         let file = match &explicit {
             Some(p) => p.clone(),
-            None => default_file()?,
+            None => match user {
+                Ok(f) => f,
+                // A service on the router can run without a home folder.
+                Err(e) => match system.map(|s| (s, Self::read_file(s))) {
+                    Some((s, Ok(Some(config)))) => return Ok(Self::from_system(config, s)),
+                    Some((_, Err(e))) => return Err(e),
+                    _ => return Err(e),
+                },
+            },
         };
-        let config = match std::fs::read_to_string(&file) {
+        match std::fs::read_to_string(&file) {
             Ok(text) => {
-                Self::parse(&text).map_err(|e| Error::Usage(format!("{}: {e}", file.display())))?
+                let config = Self::parse(&text)
+                    .map_err(|e| Error::Usage(format!("{}: {e}", file.display())))?;
+                return Ok(Config { file, ..config });
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    && (explicit.is_none() || may_be_missing) =>
-            {
-                Self::default()
-            }
+                    && (explicit.is_none() || may_be_missing) => {}
             Err(e) => return Err(Error::Usage(format!("cannot read {}: {e}", file.display()))),
-        };
-        Ok(Config { file, ..config })
+        }
+        if explicit.is_none()
+            && let Some(s) = system
+        {
+            match Self::read_file(s) {
+                Ok(Some(config)) => {
+                    return Ok(Config {
+                        file,
+                        ..Self::from_system(config, s)
+                    });
+                }
+                Ok(None) => {}
+                // `setup` and `config init` must still be able to write the user's own file,
+                // which replaces this one.
+                Err(e) if may_be_missing => {
+                    eprintln!("openwrtctl: warning: {e}; it is not used here");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Config {
+            file,
+            ..Self::default()
+        })
+    }
+    /// `None` when there is no such file.
+    fn read_file(file: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(file) {
+            Ok(text) => Self::parse(&text)
+                .map(Some)
+                .map_err(|e| Error::Usage(format!("{}: {e}", file.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Usage(format!("cannot read {}: {e}", file.display()))),
+        }
+    }
+    fn from_system(config: Self, system: &Path) -> Self {
+        Config {
+            system: Some(system.to_path_buf()),
+            ..config
+        }
+    }
+    /// The file the settings in use come from, or would come from.
+    pub fn source(&self) -> Result<PathBuf> {
+        match (&self.system, self.file.as_os_str().is_empty()) {
+            (Some(s), _) => Ok(s.clone()),
+            (None, true) => default_file(),
+            (None, false) => Ok(self.file.clone()),
+        }
     }
 }
 
@@ -322,6 +400,55 @@ mod tests {
         let c = Config::default();
         assert_eq!(Config::parse(&toml::to_string(&c).unwrap()).unwrap(), c);
         assert_eq!(Config::parse("").unwrap(), c);
+    }
+
+    #[test]
+    fn the_system_file_counts_only_when_the_user_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let system = path("system.toml");
+        std::fs::write(&system, "[router]\ntransport = \"local\"\n").unwrap();
+        let read = |explicit: Option<&str>, user: &str, new| {
+            Config::read_from(explicit.map(path), Ok(path(user)), new, Some(&system))
+        };
+        // No file of the user's: the system's settings, but writing goes to the user's file.
+        let c = read(None, "mine.toml", false).unwrap();
+        assert_eq!(c.router.transport, Transport::Local);
+        assert_eq!(
+            (c.file.clone(), c.system.clone()),
+            (path("mine.toml"), Some(system.clone()))
+        );
+        assert_eq!(c.source().unwrap(), system);
+        assert_eq!(read(None, "mine.toml", true).unwrap(), c);
+        // The user's own file wins completely.
+        std::fs::write(path("mine.toml"), "[router]\nhost = \"gate\"\n").unwrap();
+        let c = read(None, "mine.toml", false).unwrap();
+        assert_eq!(
+            (c.router.transport, c.system.clone()),
+            (Transport::Ssh, None)
+        );
+        assert_eq!(c.source().unwrap(), path("mine.toml"));
+        // A file that was named is never replaced by the system's.
+        assert!(read(Some("other.toml"), "x.toml", false).is_err());
+        let c = read(Some("other.toml"), "x.toml", true).unwrap();
+        assert_eq!((c.router.transport, c.system), (Transport::Ssh, None));
+        // Without a home folder only the system file is left, and nothing can be written.
+        let c = Config::read_from(None, Err(Error::failed("no home")), false, Some(&system));
+        let c = c.unwrap();
+        assert_eq!(
+            (c.router.transport, c.file.as_os_str().is_empty()),
+            (Transport::Local, true)
+        );
+        assert!(Config::read_from(None, Err(Error::failed("no home")), false, None).is_err());
+        // Mistakes in the system file are reported with its name.
+        std::fs::write(&system, "[router]\nhots = 1\n").unwrap();
+        let e = read(None, "none.toml", false).unwrap_err().to_string();
+        assert!(e.contains("system.toml") && e.contains("hots"), "{e}");
+        // ... but they do not stop the way out: writing the user's own file.
+        let c = read(None, "none.toml", true).unwrap();
+        assert_eq!((c.router.transport, c.system), (Transport::Ssh, None));
+        assert_eq!(c.file, path("none.toml"));
+        assert_eq!(system_file().is_some(), cfg!(unix));
     }
 
     #[test]

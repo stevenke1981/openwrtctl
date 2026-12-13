@@ -1,7 +1,7 @@
 //! Trust on first use for the router's self-signed certificate.
 use crate::error::{Error, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, aws_lc_rs, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
@@ -81,6 +81,32 @@ impl Pins {
     }
 }
 
+#[cfg(not(any(feature = "aws-lc", feature = "ring")))]
+compile_error!("enable the feature `aws-lc` or `ring` for TLS");
+
+/// The cryptography of every TLS connection: aws-lc, or ring in the router packages.
+#[cfg(feature = "aws-lc")]
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// ring has no post-quantum key exchange, which is why rustls marks it as deprecated. It is the
+/// one that builds for MIPS routers.
+#[cfg(all(feature = "ring", not(feature = "aws-lc")))]
+#[allow(deprecated)]
+pub fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Makes `provider` the process default, which reqwest needs. Call before building a client.
+pub fn install_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Err: another one is installed already, which is fine.
+        let _ = Arc::unwrap_or_clone(provider()).install_default();
+    });
+}
+
 /// Lower-case hexadecimal SHA-256 of a certificate.
 pub fn fingerprint(certificate: &[u8]) -> String {
     let hash = Sha256::digest(certificate);
@@ -101,7 +127,7 @@ impl PinVerifier {
         Arc::new(PinVerifier {
             expected,
             seen: Mutex::default(),
-            provider: Arc::new(aws_lc_rs::default_provider()),
+            provider: provider(),
         })
     }
     /// The fingerprint of the certificate the server showed last.

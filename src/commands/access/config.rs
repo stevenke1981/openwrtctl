@@ -22,7 +22,7 @@ pub enum Action {
     },
     /// Show the settings in use, defaults included
     Show,
-    /// Show where the configuration file is
+    /// Show which configuration file is used
     Path,
 }
 
@@ -35,24 +35,36 @@ pub fn file(config: &Config) -> Result<PathBuf> {
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
-    let file = file(&ctx.config)?;
-    let shown = file.display().to_string();
+    let source = ctx.config.source()?;
+    let system = ctx.config.system.is_some();
     match args.action {
-        Action::Path => Ok(Outcome::new(
-            json!({"file": shown, "exists": file.exists()}),
-            shown + "\n",
-        )),
+        Action::Path => {
+            let shown = source.display().to_string();
+            // Writing goes to the user's own file, which then replaces the system-wide one.
+            let writes_to = file(&ctx.config).ok().map(|f| f.display().to_string());
+            Ok(Outcome::new(
+                json!({"file": shown, "exists": source.exists(), "system": system,
+                       "writes_to": writes_to}),
+                shown + "\n",
+            ))
+        }
         Action::Init { force } => {
+            let file = file(&ctx.config)?;
+            let shown = file.display().to_string();
             if file.exists() && !force {
                 return Err(Error::failed(format!(
                     "{shown} already exists; --force replaces it"
                 )));
             }
             config::write_private(&file, TEMPLATE)?;
-            Ok(Outcome::new(
-                json!({"file": shown}),
-                format!("Wrote {shown}. Next: openwrtctl setup HOST\n"),
-            ))
+            let mut text = format!("Wrote {shown}. Next: openwrtctl setup HOST\n");
+            if system {
+                text += &format!(
+                    "It replaces {} for you; on the router itself, use openwrtctl setup --local\n",
+                    source.display()
+                );
+            }
+            Ok(Outcome::new(json!({"file": shown}), text))
         }
         Action::Show => {
             let mut c = ctx.config.clone();
@@ -63,6 +75,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
             }
             let text = toml::to_string(&c)
                 .map_err(|e| Error::failed(format!("cannot show the settings: {e}")))?;
+            let shown = source.display().to_string();
             let mut data = json!(c);
             data["file"] = json!(shown);
             Ok(Outcome::new(data, format!("# {shown}\n{text}")))
@@ -91,6 +104,46 @@ mod tests {
         assert_eq!(
             Config::load(Some(&ctx.config.file)).unwrap().file,
             ctx.config.file
+        );
+    }
+
+    #[test]
+    fn the_path_is_the_system_file_while_it_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config.file = dir.path().join("mine.toml");
+        ctx.config.system = Some(dir.path().join("system.toml"));
+        std::fs::write(ctx.config.system.as_ref().unwrap(), "").unwrap();
+        let path = run(
+            &ctx,
+            &Args {
+                action: Action::Path,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            path.text.trim(),
+            dir.path().join("system.toml").display().to_string()
+        );
+        assert_eq!(path.data["system"], true);
+        assert_eq!(path.data["exists"], true);
+        assert_eq!(
+            path.data["writes_to"],
+            ctx.config.file.display().to_string()
+        );
+        // Writing goes to the user's own file.
+        let init = run(
+            &ctx,
+            &Args {
+                action: Action::Init { force: false },
+            },
+        )
+        .unwrap();
+        assert!(ctx.config.file.exists());
+        assert!(init.text.contains("replaces"), "{}", init.text);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("system.toml")).unwrap(),
+            ""
         );
     }
 

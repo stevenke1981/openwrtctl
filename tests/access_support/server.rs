@@ -29,7 +29,10 @@ impl Identity {
     }
     fn from_parts(cert: CertificateDer<'static>, key: Vec<u8>) -> Self {
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key));
-        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+        let key = openwrtctl::router::tls::provider()
+            .key_provider
+            .load_private_key(key)
+            .unwrap();
         Identity {
             fingerprint: openwrtctl::router::tls::fingerprint(&cert),
             key: Arc::new(CertifiedKey::new(vec![cert], key)),
@@ -46,7 +49,7 @@ impl ResolvesServerCert for Always {
 }
 
 fn tls(id: &Identity) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = openwrtctl::router::tls::provider();
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::ALL_VERSIONS)
         .unwrap()

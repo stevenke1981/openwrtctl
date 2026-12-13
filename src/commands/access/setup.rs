@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::model::release::Board;
 use crate::outcome::{Outcome, safe};
 use crate::router::http::{HttpRouter, host_port, url};
+use crate::router::local::LocalRouter;
 use crate::router::ssh::SshRouter;
 use crate::router::ssh_target::{Destination, check_host, ssh_program};
 use crate::router::tls::Pins;
@@ -40,13 +41,24 @@ pub struct Args {
     /// Take the password from OPENWRTCTL_PASSWORD every time
     #[arg(long, requires = "http")]
     pub env: bool,
+    /// openwrtctl runs on the router itself: use its own shell, no address or sign-in
+    #[arg(long, conflicts_with_all = ["host", "http", "user", "port", "key"])]
+    pub local: bool,
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     let new = plan(ctx, args)?;
     let mut to_store = None;
     let (session, board) = match new.router.transport {
-        Transport::Ssh => over_ssh(ctx, &new)?,
+        Transport::Ssh => {
+            let found = over_ssh(ctx, &new)?;
+            let on_openwrt = std::path::Path::new(crate::router::local::RELEASE_FILE).exists();
+            if let Some(hint) = loopback_hint(&found.0, on_openwrt) {
+                eprintln!("openwrtctl: warning: {hint}");
+            }
+            found
+        }
+        Transport::Local => test(&LocalRouter::new())?,
         Transport::Http => {
             let address = url(&new)?;
             // The certificate is shown and confirmed like an SSH host key, before any password.
@@ -75,10 +87,30 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
 fn plan(ctx: &Ctx, args: &Args) -> Result<Config> {
     let old = &ctx.config;
     let mut new = old.clone();
-    new.router.transport = match args.http {
-        true => Transport::Http,
-        false => Transport::Ssh,
+    // It is saved to the user's own file, which then replaces the system-wide one.
+    new.system = None;
+    new.router.transport = match (args.http, args.local) {
+        (true, _) => Transport::Http,
+        (false, true) => Transport::Local,
+        (false, false) => Transport::Ssh,
     };
+    if args.local {
+        new.router.host.clear();
+        if !old.router.host.is_empty() {
+            new.ssh = Ssh::default();
+            new.http = Http {
+                keyring_service: old.http.keyring_service.clone(),
+                ..Default::default()
+            };
+        }
+        return Ok(new);
+    }
+    // Before any connection or password: there is nowhere to keep it.
+    if args.keyring && !crate::credentials::vault::AVAILABLE {
+        return Err(Error::Usage(
+            crate::credentials::vault::missing().to_string(),
+        ));
+    }
     let mut missing = vec![];
     match &args.host {
         Some(h) => new.router.host = h.clone(),
@@ -155,6 +187,17 @@ fn ask(question: &str) -> Result<String> {
 
 type Found = (SessionInfo, Option<Board>);
 
+/// SSH from the router to itself works, but `local` is the way there.
+fn loopback_hint(session: &SessionInfo, on_openwrt: bool) -> Option<String> {
+    let client = session.client_address?.to_canonical();
+    (on_openwrt && client.is_loopback()).then(|| {
+        "this SSH connection goes from the router to itself. openwrtctl setup --local does the \
+         same without SSH; either way, changes that can cut access wait for you to confirm them \
+         from a new connection"
+            .to_string()
+    })
+}
+
 fn over_ssh(ctx: &Ctx, new: &Config) -> Result<Found> {
     let connect = || test(&SshRouter::new(new, ctx.no_input)?);
     match connect() {
@@ -186,7 +229,12 @@ fn save(
     let file = config::file(&ctx.config)?;
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // The user's file starts as a copy of the system-wide one the settings came from.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match &ctx.config.system {
+            Some(system) => std::fs::read_to_string(system)
+                .map_err(|e| Error::failed(format!("cannot read {}: {e}", system.display())))?,
+            None => String::new(),
+        },
         Err(e) => {
             return Err(Error::failed(format!(
                 "cannot read {}: {e}",
@@ -285,6 +333,102 @@ mod tests {
         assert_eq!(new.http.url, "https://[2001:db8::1]:8443/ubus");
         assert_eq!(new.http.password_command, ["pass", "-x"]);
         assert_eq!(new.http.source, Source::Command);
+    }
+
+    #[test]
+    fn local_needs_no_host_and_drops_the_old_routers_settings() {
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config.router.host = "192.0.2.1".into();
+        ctx.config.ssh.port = 2222;
+        ctx.config.system = Some("/etc/openwrtctl/config.toml".into());
+        let new = plan(&ctx, &args(&["--local"])).unwrap();
+        assert_eq!(new.router.transport, Transport::Local);
+        assert_eq!((new.router.host.as_str(), new.ssh.port), ("", 0));
+        assert_eq!(new.system, None, "saved to the user's own file");
+        for line in [
+            &["--local", "192.0.2.1"][..],
+            &["--local", "--http"],
+            &["--local", "--user", "x"],
+        ] {
+            use clap::Parser;
+            #[derive(clap::Parser)]
+            struct Line {
+                #[command(flatten)]
+                args: Args,
+            }
+            assert!(
+                Line::try_parse_from([&["x"], line].concat()).is_err(),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_is_saved_only_where_it_works() {
+        if std::path::Path::new(crate::router::local::RELEASE_FILE).exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config.file = dir.path().join("config.toml");
+        let e = run(&ctx, &args(&["--local"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("OpenWrt router itself"), "{e}");
+        assert!(!ctx.config.file.exists());
+    }
+
+    #[test]
+    fn the_users_file_starts_from_the_system_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system.toml");
+        std::fs::write(
+            &system,
+            "# installed\n[router]\ntransport = \"local\"\n[alert]\nmax_celsius = 70\n",
+        )
+        .unwrap();
+        let mut ctx = FakeRouter::new().ctx();
+        ctx.config = Config::parse(&std::fs::read_to_string(&system).unwrap()).unwrap();
+        ctx.config.file = dir.path().join("mine.toml");
+        ctx.config.system = Some(system);
+        let new = plan(&ctx, &args(&["--local"])).unwrap();
+        let session = SessionInfo {
+            transport: "local".into(),
+            host: "gate".into(),
+            user: "root".into(),
+            client_address: None,
+        };
+        save(&ctx, &new, None, &session, None).unwrap();
+        let saved = Config::load(Some(&ctx.config.file)).unwrap();
+        assert_eq!(saved.alert.max_celsius, 70);
+        assert_eq!(saved.router.transport, Transport::Local);
+    }
+
+    /// The router packages are built without a credential store.
+    #[test]
+    #[cfg(not(feature = "keyring"))]
+    fn without_a_credential_store_keyring_is_refused_at_once() {
+        let router = FakeRouter::new();
+        let ctx = router.ctx();
+        let e = plan(&ctx, &args(&["192.0.2.1", "--http", "--keyring"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("has none"), "{e}");
+        assert_eq!(router.sent(), []);
+    }
+
+    #[test]
+    fn ssh_to_the_router_itself_points_to_local() {
+        let session = |client: &str| SessionInfo {
+            transport: "ssh".into(),
+            host: "127.0.0.1".into(),
+            user: "root".into(),
+            client_address: Some(client.parse().unwrap()),
+        };
+        for client in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let hint = loopback_hint(&session(client), true).unwrap();
+            assert!(hint.contains("setup --local"), "{hint}");
+            assert!(loopback_hint(&session(client), false).is_none());
+        }
+        assert!(loopback_hint(&session("192.0.2.100"), true).is_none());
     }
 
     #[test]

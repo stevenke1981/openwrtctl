@@ -105,6 +105,7 @@ impl HttpRouter {
         if let Some(c) = &st.client {
             return Ok(c.clone());
         }
+        super::tls::install_provider();
         let mut builder = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

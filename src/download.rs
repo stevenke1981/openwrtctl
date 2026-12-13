@@ -73,6 +73,7 @@ impl Fetch for Https {
     fn send(&self, request: &Request) -> Result<Response> {
         let url = &request.url;
         // Also refuses a redirect to plain HTTP.
+        crate::router::tls::install_provider();
         let client = reqwest::blocking::Client::builder()
             .https_only(true)
             .user_agent(concat!("openwrtctl/", env!("CARGO_PKG_VERSION")))

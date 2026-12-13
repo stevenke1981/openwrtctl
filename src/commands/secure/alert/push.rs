@@ -87,6 +87,7 @@ impl Webhook {
     }
     pub fn send(&self, body: &Value) -> Result<()> {
         let failed = |e: reqwest::Error| Error::failed(e.without_url().to_string());
+        crate::router::tls::install_provider();
         let mut client = Client::builder()
             .user_agent(concat!("openwrtctl/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))

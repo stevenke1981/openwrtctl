@@ -11,7 +11,11 @@ pub trait Vault: Send + Sync {
 
 pub struct SystemVault;
 
+/// Whether this build has a credential store at all.
+pub const AVAILABLE: bool = cfg!(feature = "keyring");
+
 /// The library's message can contain the stored bytes, so only the kind of problem is shown.
+#[cfg(feature = "keyring")]
 fn failed(e: keyring::Error) -> Error {
     let why = match e {
         keyring::Error::NoDefaultStore => "there is none on this system",
@@ -24,6 +28,7 @@ fn failed(e: keyring::Error) -> Error {
     Error::failed(format!("credential store: {why}"))
 }
 
+#[cfg(feature = "keyring")]
 impl Vault for SystemVault {
     fn get(&self, service: &str, account: &str) -> Result<Option<Secret>> {
         match keyring::Entry::new(service, account).and_then(|e| e.get_password()) {
@@ -46,7 +51,28 @@ impl Vault for SystemVault {
     }
 }
 
-#[cfg(test)]
+/// Builds without the `keyring` feature (the router packages) have no credential store.
+pub fn missing() -> Error {
+    Error::failed(
+        "credential store: this build of openwrtctl has none; use password_command, \
+         OPENWRTCTL_PASSWORD or the prompt",
+    )
+}
+
+#[cfg(not(feature = "keyring"))]
+impl Vault for SystemVault {
+    fn get(&self, _service: &str, _account: &str) -> Result<Option<Secret>> {
+        Err(missing())
+    }
+    fn set(&self, _service: &str, _account: &str, _password: &Secret) -> Result<()> {
+        Err(missing())
+    }
+    fn delete(&self, _service: &str, _account: &str) -> Result<bool> {
+        Err(missing())
+    }
+}
+
+#[cfg(all(test, feature = "keyring"))]
 mod tests {
     use super::*;
 

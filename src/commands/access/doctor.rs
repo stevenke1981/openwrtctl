@@ -1,4 +1,3 @@
-use super::config;
 use crate::config::Transport;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
@@ -73,6 +72,16 @@ const MAX_CLOCK_DIFFERENCE: u64 = 120;
 
 pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
     let mut report = Report::default();
+    if ctx.config.router.transport == Transport::Local {
+        let file = ctx.config.source()?;
+        report.pass("configuration", file.display().to_string());
+        report.skip(
+            &["identity", "sign_in"],
+            "openwrtctl runs on the router itself: nothing to trust or sign in to",
+        );
+        here(ctx.router.as_ref(), ctx.no_input, &mut report);
+        return Ok(outcome(&report));
+    }
     if local(ctx, &mut report)? {
         remote(
             ctx.router.as_ref(),
@@ -107,7 +116,7 @@ fn outcome(report: &Report) -> Outcome {
 /// What can be checked without signing in. `false`: there is no point in going on.
 fn local(ctx: &Ctx, report: &mut Report) -> Result<bool> {
     let c = &ctx.config;
-    let file = config::file(c)?;
+    let file = c.source()?;
     let connect_timeout = Duration::from_secs(c.router.connect_timeout_secs.max(1));
     if c.router.host.is_empty() && (c.router.transport == Transport::Ssh || c.http.url.is_empty()) {
         report.add(
@@ -135,6 +144,8 @@ fn local(ctx: &Ctx, report: &mut Report) -> Result<bool> {
                 return Ok(false);
             }
         },
+        // Checked by `here`.
+        Transport::Local => return Ok(true),
         Transport::Ssh => {
             let d = Destination::new(c, ssh_program());
             if let Err(e) = d.check() {
@@ -237,6 +248,122 @@ fn remote(router: &dyn Router, transport: Transport, report: &mut Report) {
     clock(router, report);
 }
 
+/// What openwrtctl needs on the router it runs on, asked in one go.
+const HERE: &str = r#"[ -f /etc/openwrt_release ] && echo release=yes
+echo "user=$(id -un)"
+command -v ubus >/dev/null && echo ubus=yes
+ucode -e 'try { require("fs"); require("ubus"); } catch (e) { exit(101); }' >/dev/null 2>&1
+echo "ucode=$?""#;
+const HERE_CHECKS: &[&str] = &["system", "root", "ubus", "ucode"];
+
+/// The checks for `local`, where openwrtctl runs on the router itself.
+fn here(router: &dyn Router, no_input: bool, report: &mut Report) {
+    let later = || {
+        [
+            &HERE_CHECKS[1..],
+            &["openwrt", "settings", "changes", "objects", "clock"],
+        ]
+    };
+    let out = match router.exec(&Exec::read(["sh", "-c", HERE])) {
+        Ok(out) => out.text(),
+        // The error says what to do instead.
+        Err(e) => {
+            report.fail("system", &e, "");
+            for names in later() {
+                report.skip(names, "not on an OpenWrt router");
+            }
+            return;
+        }
+    };
+    let value = |key: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let release = value("release") == "yes";
+    if release {
+        report.pass(
+            "system",
+            format!("OpenWrt ({})", crate::router::local::RELEASE_FILE),
+        );
+    } else {
+        report.add(
+            "system",
+            Status::Fail,
+            format!(
+                "{} is missing: this is not OpenWrt",
+                crate::router::local::RELEASE_FILE
+            ),
+            "on other computers, reach the router with `openwrtctl setup HOST`",
+        );
+    }
+    match value("user").as_str() {
+        "root" => report.pass("root", "runs as root"),
+        user => report.add(
+            "root",
+            Status::Fail,
+            format!(
+                "runs as {:?}; the settings and most ubus calls need root",
+                safe(user)
+            ),
+            "run openwrtctl as root",
+        ),
+    }
+    let ubus = value("ubus") == "yes";
+    if ubus {
+        report.pass("ubus", "the ubus program is there");
+    } else {
+        report.add(
+            "ubus",
+            Status::Fail,
+            "there is no ubus program",
+            "openwrtctl needs the ubus of OpenWrt",
+        );
+    }
+    let install = "install the packages ucode, ucode-mod-fs and ucode-mod-ubus";
+    match value("ucode").as_str() {
+        "0" => report.pass(
+            "ucode",
+            "with the modules fs and ubus: secrets stay out of process lists",
+        ),
+        status => report.add(
+            "ucode",
+            Status::Warn,
+            match status {
+                "101" => "the ucode modules fs or ubus are missing: settings with secrets, such as Wi-Fi passwords, cannot be changed".to_string(),
+                "127" => "there is no ucode: settings with secrets, such as Wi-Fi passwords, cannot be changed".to_string(),
+                s => format!("ucode ended with status {}", safe(s)),
+            },
+            install,
+        ),
+    }
+    if !(release && ubus) {
+        report.skip(later()[1], "needs OpenWrt with ubus");
+        return;
+    }
+    match Board::load(router) {
+        Ok(b) => version(&b, report),
+        Err(e) => report.fail("openwrt", &e, ""),
+    }
+    settings(router, report);
+    if no_input {
+        // Only a person at a terminal can confirm what can cut access; see `apply`.
+        report.add(
+            "changes",
+            Status::Warn,
+            "only of `system` and `luci` settings: without a terminal (or with --no-input), \
+             changes that can cut access are refused, because only you can confirm them",
+            "run openwrtctl in a terminal to change network, firewall, Wi-Fi or other settings",
+        );
+    } else {
+        changes(Transport::Local, report);
+    }
+    objects(router, report);
+    report.skip(&["clock"], "this is the router's own clock");
+}
+
 fn version(b: &Board, report: &mut Report) {
     let name = format!("{} {} on {}", b.distribution, b.version, b.model);
     let supported = b
@@ -270,6 +397,11 @@ fn settings(router: &dyn Router, report: &mut Report) {
 fn changes(transport: Transport, report: &mut Report) {
     match transport {
         Transport::Ssh => report.pass("changes", "possible, with automatic rollback"),
+        Transport::Local => report.pass(
+            "changes",
+            "possible, with automatic rollback; changes that can cut access wait until you \
+             confirm them from a new connection",
+        ),
         Transport::Http => report.add(
             "changes",
             Status::Warn,
@@ -428,6 +560,98 @@ mod tests {
         let router = board("24.10.2");
         check(&router);
         assert_eq!(router.writes(), []);
+    }
+
+    /// The router `here` sees; `release`, `user`, `ucode`: what the checks find.
+    fn on_router(release: bool, user: &'static str, ucode: &'static str) -> FakeRouter {
+        board("24.10.2").handle_exec(move |e| {
+            (e.argv.get(2).map(String::as_str) == Some(HERE)).then(|| {
+                let release = if release { "release=yes\n" } else { "" };
+                let text = format!("{release}user={user}\nubus=yes\nucode={ucode}\n");
+                Ok(crate::router::ExecOutput {
+                    stdout: text.into_bytes(),
+                    ..Default::default()
+                })
+            })
+        })
+    }
+
+    fn here_checks(router: &FakeRouter) -> Vec<(&'static str, Status)> {
+        here_checks_with(router, false)
+    }
+
+    fn here_checks_with(router: &FakeRouter, no_input: bool) -> Vec<(&'static str, Status)> {
+        let mut ctx = router.ctx();
+        ctx.no_input = no_input;
+        ctx.config.router.transport = Transport::Local;
+        let out = run(&ctx, &Args {}).unwrap();
+        let checks = out.data["checks"].as_array().unwrap().clone();
+        let names = [
+            "configuration",
+            "identity",
+            "sign_in",
+            "system",
+            "root",
+            "ubus",
+            "ucode",
+            "openwrt",
+            "settings",
+            "changes",
+            "objects",
+            "clock",
+        ];
+        assert_eq!(checks.len(), names.len(), "{checks:?}");
+        let status = |c: &serde_json::Value| match c["status"].as_str().unwrap() {
+            "pass" => Status::Pass,
+            "warn" => Status::Warn,
+            "fail" => Status::Fail,
+            _ => Status::Skip,
+        };
+        names
+            .iter()
+            .zip(&checks)
+            .map(|(n, c)| {
+                assert_eq!(c["name"], *n);
+                (*n, status(c))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn on_the_router_itself() {
+        let status =
+            |checks: &[(&str, Status)], name| checks.iter().find(|c| c.0 == name).unwrap().1;
+        let good = here_checks(&on_router(true, "root", "0"));
+        for name in [
+            "configuration",
+            "system",
+            "root",
+            "ubus",
+            "ucode",
+            "openwrt",
+            "settings",
+            "changes",
+        ] {
+            assert_eq!(status(&good, name), Status::Pass, "{name}");
+        }
+        assert_eq!(status(&good, "identity"), Status::Skip);
+        // Without a terminal nobody can confirm what can cut access.
+        let unattended = here_checks_with(&on_router(true, "root", "0"), true);
+        assert_eq!(status(&unattended, "changes"), Status::Warn);
+        let user = here_checks(&on_router(true, "nobody", "101"));
+        assert_eq!(
+            (status(&user, "root"), status(&user, "ucode")),
+            (Status::Fail, Status::Warn)
+        );
+        let elsewhere = here_checks(&on_router(false, "root", "127"));
+        assert_eq!(status(&elsewhere, "system"), Status::Fail);
+        assert_eq!(status(&elsewhere, "settings"), Status::Skip);
+        // No shell at all, as on Windows: one failure, the rest skipped.
+        let none = here_checks(
+            &FakeRouter::new().handle_exec(|_| Some(Err(Error::Usage("not OpenWrt".into())))),
+        );
+        assert_eq!(status(&none, "system"), Status::Fail);
+        assert!(none[4..].iter().all(|c| c.1 == Status::Skip), "{none:?}");
     }
 
     #[test]

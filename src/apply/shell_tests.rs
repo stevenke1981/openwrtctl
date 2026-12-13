@@ -106,6 +106,9 @@ struct ShellRouter {
 
 impl Router for ShellRouter {
     fn call(&self, call: &Call) -> Result<Value> {
+        if call.label() == "network.interface dump" {
+            return Ok(json!({"interface": []}));
+        }
         assert_eq!(call.label(), "uci get");
         let file = self.folder.join("etc/config").join("firewall");
         let mut section = json!({".name": "a", ".type": "rule", ".anonymous": false, ".index": 0});
@@ -140,7 +143,12 @@ impl Router for ShellRouter {
         })
     }
     fn session(&self) -> Result<SessionInfo> {
-        unreachable!()
+        Ok(SessionInfo {
+            transport: "ssh".into(),
+            host: "192.0.2.1".into(),
+            user: "root".into(),
+            client_address: Some([192, 0, 2, 100].into()),
+        })
     }
     fn reconnect(&self) -> Result<()> {
         Ok(())
@@ -175,7 +183,12 @@ fn the_applier_and_the_agent_understand_each_other() {
         folder: folder.clone(),
     };
     let change = ChangeSet::new("t", vec![UciOp::set("firewall", "a", "x", "it is 2")]);
-    let result = session::run(&router, &change, &session::SystemClock::new());
+    let result = session::run(
+        &router,
+        &change,
+        &session::SystemClock::new(),
+        &super::Witness::default(),
+    );
     let log = std::fs::read_to_string(folder.join("log")).unwrap_or_default();
     result.unwrap_or_else(|e| panic!("{e}\n{log}"));
     assert_eq!(
