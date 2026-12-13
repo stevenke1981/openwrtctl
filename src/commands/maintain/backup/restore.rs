@@ -1,7 +1,7 @@
 use super::super::archive::Archive;
 use super::super::transfer::TempDir;
 use super::super::wait::{Mark, restart, until_back};
-use super::super::{Env, local, progress};
+use super::super::{Env, local, pending, progress};
 use super::{About, read, save};
 use crate::context::Ctx;
 use crate::error::{Error, Result};
@@ -10,21 +10,45 @@ use crate::model::release::Board;
 use crate::model::uci;
 use crate::outcome::{Outcome, safe};
 use crate::packages;
-use crate::router::Exec;
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
 const PATIENCE: Duration = Duration::from_secs(300);
 
-pub fn run(ctx: &Ctx, env: &Env, file: &Path, dry_run: bool, no_wait: bool) -> Result<Outcome> {
+pub struct Options {
+    pub dry_run: bool,
+    pub no_wait: bool,
+    /// Also from another model or with another compat_version.
+    pub force: bool,
+}
+
+pub fn run(ctx: &Ctx, env: &Env, file: &Path, options: Options) -> Result<Outcome> {
+    let Options {
+        dry_run,
+        no_wait,
+        force,
+    } = options;
     let data = read(file)?;
     let archive = Archive::read(&data)?;
     archive.check()?;
     let router = ctx.router.as_ref();
     let board = Board::load(router)?;
+    pending::check(router)?;
     let about = About::load(file, &data);
-    let warnings = compare(ctx, &archive, about.as_ref(), &board)?;
+    let found = compare(ctx, &archive, about.as_ref(), &board)?;
+    let serious: Vec<&str> = found
+        .iter()
+        .filter(|(_, serious)| *serious)
+        .map(|(w, _)| w.as_str())
+        .collect();
+    if !serious.is_empty() && !force {
+        return Err(Error::failed(format!(
+            "{}. Restored settings that do not fit can make the router unreachable, and nothing undoes them by itself. --force restores it anyway; keep a way to recover the router at hand",
+            safe(&serious.join("; "))
+        )));
+    }
+    let warnings: Vec<String> = found.into_iter().map(|(w, _)| w).collect();
     let address = archive
         .uci("network", "interface", Some("lan"), "ipaddr")
         .pop();
@@ -72,18 +96,34 @@ pub fn run(ctx: &Ctx, env: &Env, file: &Path, dry_run: bool, no_wait: bool) -> R
     {
         let tmp = TempDir::create(router)?;
         let path = tmp.upload("restore.tar.gz", &data, &|_| ())?;
-        let exec = Exec::write(["sysupgrade", "-r", &path]).timeout(180);
-        router
-            .exec(&exec)
-            .and_then(|o| o.ok("sysupgrade -r"))
-            .map_err(|e| {
-                Error::failed(format!(
-                    "{e}. Part of the files may have been replaced; the router was not restarted. {undo}"
-                ))
-            })?;
+        // Under the lock of the settings agent: nothing may be mounted over the files.
+        let exec = pending::locked(&["sysupgrade", "-r", &path]).timeout(180);
+        let out = router.exec(&exec).map_err(|e| match e {
+            Error::NotSent(m) => Error::NotSent(format!("{m}. Nothing was restored")),
+            e => Error::failed(format!(
+                "{e}. Part of the files may have been replaced; the router was not restarted. {undo}"
+            )),
+        })?;
+        pending::refusal(&out)?;
+        out.ok("sysupgrade -r").map_err(|e| {
+            Error::failed(format!(
+                "{e}. Part of the files may have been replaced; the router was not restarted. {undo}"
+            ))
+        })?;
     }
-    let mark = Mark::now(router, env.clock.as_ref())?;
-    restart(router)?;
+    let not_restarted = |e: Error| {
+        let hint = format!(
+            "The files were restored, but the router was not restarted, so it does not use them yet: restart it with 'openwrtctl reboot'. {undo}"
+        );
+        match e {
+            Error::Unreachable(m) => Error::Unreachable(format!("{m}. {hint}")),
+            Error::NotSent(m) => Error::NotSent(format!("{m}. {hint}")),
+            Error::SignIn(m) => Error::SignIn(format!("{m}. {hint}")),
+            e => Error::failed(format!("{e}. {hint}")),
+        }
+    };
+    let mark = Mark::now(router, env.clock.as_ref()).map_err(not_restarted)?;
+    restart(router).map_err(not_restarted)?;
     let mut result = data_of(true);
     result["previous"] = json!(old);
     if no_wait {
@@ -114,20 +154,22 @@ pub fn run(ctx: &Ctx, env: &Env, file: &Path, dry_run: bool, no_wait: bool) -> R
     ))
 }
 
-/// What suggests that the backup belongs to another model or release.
+/// What suggests that the backup belongs to another model or release; `true` for what needs
+/// `--force`.
 fn compare(
     ctx: &Ctx,
     archive: &Archive,
     about: Option<&About>,
     board: &Board,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, bool)>> {
+    let mut found = Vec::new();
     let mut warnings = Vec::new();
     if let Some(a) = about {
         if a.board_name != board.board_name {
-            warnings.push(format!(
+            found.push((format!(
                 "the backup is from another model ({}): its network ports and radios do not fit this one, and it can become unreachable",
                 a.board_name
-            ));
+            ), true));
         }
         if branch_of(&a.version) != branch_of(&board.version)
             || a.distribution != board.distribution
@@ -164,11 +206,12 @@ fn compare(
             .find_map(|s| s.get("compat_version").map(str::to_string)),
     );
     if theirs != ours {
-        warnings.push(format!(
+        found.push((format!(
             "the settings have compat_version {theirs}, the router has {ours}: the network settings are from before or after an incompatible change"
-        ));
+        ), true));
     }
-    Ok(warnings)
+    found.extend(warnings.into_iter().map(|w| (w, false)));
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -194,7 +237,10 @@ mod tests {
         std::fs::write(&file, backup).unwrap();
         let mut asked = 0;
         let router = FakeRouter::new()
-            .prints(&["sysupgrade", "-r"], "")
+            .handle_exec(|e| {
+                let restore = pending::fake::program(&e.argv).starts_with(&["sysupgrade".into()]);
+                restore.then(|| Ok(ExecOutput::default()))
+            })
             .on("system", "reboot", json!(null))
             .on(
                 "system",
@@ -217,14 +263,28 @@ mod tests {
     }
     impl Setup {
         fn go(&self, yes: bool, dry_run: bool) -> Result<Outcome> {
+            self.go_with(yes, dry_run, false)
+        }
+        fn go_with(&self, yes: bool, dry_run: bool, force: bool) -> Result<Outcome> {
             let mut ctx = self.router.ctx();
             ctx.yes = yes;
             let env = env(&FakeFetch::default(), self.folder.path());
-            run(&ctx, &env, &self.file, dry_run, false)
+            let options = Options {
+                dry_run,
+                no_wait: false,
+                force,
+            };
+            run(&ctx, &env, &self.file, options)
         }
         fn programs(&self) -> Vec<String> {
             let name = |s: &Sent| match s {
-                Sent::Exec(e) if e.argv[0] == "sysupgrade" => Some(e.argv[..2].join(" ")),
+                Sent::Exec(e)
+                    if pending::fake::program(&e.argv)
+                        .first()
+                        .is_some_and(|p| p == "sysupgrade") =>
+                {
+                    Some(pending::fake::program(&e.argv)[..2].join(" "))
+                }
                 Sent::Call(c) if c.method == "reboot" => Some("reboot".into()),
                 _ => None,
             };
@@ -279,12 +339,14 @@ mod tests {
     fn without_a_backup_of_the_old_settings_nothing_is_restored() {
         let s = setup(&archive::sample(), false);
         let broken = s.router.clone().handle_exec(|e| {
-            (e.argv[0] == "sysupgrade" && e.argv[1] == "-b").then(|| {
-                Ok(ExecOutput {
-                    exit: 1,
-                    ..Default::default()
-                })
-            })
+            (pending::fake::program(&e.argv).starts_with(&["sysupgrade".into(), "-b".into()])).then(
+                || {
+                    Ok(ExecOutput {
+                        exit: 1,
+                        ..Default::default()
+                    })
+                },
+            )
         });
         let s = Setup {
             router: broken,
@@ -324,10 +386,55 @@ mod tests {
             "wireless",
             &[("radio0", "wifi-device", json!({"path": "soc/a"}))],
         );
-        let o = s.go(true, true).unwrap();
+        // Another model or compat_version stops it; it would be restored without a way back.
+        for dry_run in [true, false] {
+            let e = s.go(true, dry_run).unwrap_err().to_string();
+            assert!(
+                e.contains("another model (acme,two)") && e.contains("--force"),
+                "{e}"
+            );
+            assert!(e.contains("compat_version 1.0"), "{e}");
+        }
+        assert!(s.router.writes().is_empty());
+        let o = s.go_with(true, true, true).unwrap();
         let w = o.data["warnings"].as_array().unwrap();
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(o.text.contains("another model (acme,two)"), "{}", o.text);
         assert!(o.text.contains("23.05.6") && o.text.contains("compat_version 1.0"));
+        s.go_with(true, false, true).unwrap();
+        assert_eq!(s.programs(), ["sysupgrade -b", "sysupgrade -r", "reboot"]);
+    }
+
+    #[test]
+    fn nothing_is_restored_while_a_settings_change_waits() {
+        let s = setup(&archive::sample(), false);
+        let s = Setup {
+            router: pending::fake::waiting(s.router.clone()),
+            ..s
+        };
+        for dry_run in [true, false] {
+            let e = s.go(true, dry_run).unwrap_err().to_string();
+            assert!(e.contains("not finished") && e.contains("uci show"), "{e}");
+        }
+        assert!(s.router.writes().is_empty());
+    }
+
+    #[test]
+    fn a_failed_restart_still_says_how_to_undo() {
+        let s = setup(&archive::sample(), false);
+        let refused = s
+            .router
+            .clone()
+            .handle(|c| (c.method == "reboot").then(|| Err(crate::testing::ubus_error(c, 6))));
+        let s = Setup {
+            router: refused,
+            ..s
+        };
+        let e = s.go(true, false).unwrap_err().to_string();
+        assert!(
+            e.contains("not restarted") && e.contains("backup restore"),
+            "{e}"
+        );
+        assert!(s.programs().contains(&"sysupgrade -r".to_string()));
     }
 }

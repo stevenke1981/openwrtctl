@@ -1,7 +1,7 @@
 use super::super::backup;
 use super::super::transfer::TempDir;
 use super::super::wait::{Mark, lost, until_back};
-use super::super::{Env, local, progress, size};
+use super::super::{Env, local, pending, progress, size};
 use super::{InstallArgs, choose, fetch, fetch_official, gate};
 use crate::context::Ctx;
 use crate::error::{Error, Result};
@@ -51,7 +51,7 @@ pub fn run(ctx: &Ctx, env: &Env, args: &InstallArgs) -> Result<Outcome> {
                 with_packages: false,
             }
         }
-        None => match load(env, args, &board, &releases, &changes)? {
+        None => match load(router, env, args, &board, &releases, &changes)? {
             Loaded::Image(c) => *c,
             Loaded::Nothing(outcome) => return Ok(outcome),
         },
@@ -63,6 +63,9 @@ pub fn run(ctx: &Ctx, env: &Env, args: &InstallArgs) -> Result<Outcome> {
     gate::step(image, &board, &releases)?;
     gate::compat(ctx, image)?;
     gate::memory(ctx, candidate.data.len() as u64)?;
+    // The settings are kept through the mounts of a change that waits for its confirmation, and
+    // the upgrade would end its watchdog.
+    pending::check(router)?;
 
     let text = facts(&candidate, &board, &changes, &notes);
     let mut result = json!({
@@ -138,6 +141,7 @@ enum Loaded {
 
 /// Finds and downloads the image when no file was given.
 fn load(
+    router: &dyn crate::router::Router,
     env: &Env,
     args: &InstallArgs,
     board: &Board,
@@ -160,7 +164,9 @@ fn load(
             format!("OpenWrt {version} is the newest release and already installed.\n"),
         )));
     }
-    let official = Profiles::load(net, version, &board.target)?.sysupgrade(&board.board_name)?;
+    let rootfs = super::rootfs(router);
+    let official = Profiles::load(net, version, &board.target)?
+        .sysupgrade(&board.board_name, rootfs.as_deref())?;
     let (data, origin) = if args.with_packages {
         let changes = changes
             .as_ref()
@@ -183,7 +189,7 @@ fn load(
         }
         progress(&format!("Sending to {what}"));
         let sleep = |t: Duration| env.clock.sleep(t);
-        let built = asu::build(net, &body, &sleep, &|t| progress(t))?;
+        let built = asu::build(net, &body, rootfs.as_deref(), &sleep, &|t| progress(t))?;
         let data = fetch(env, &built.url, &built.sha256, built.size)?;
         (data, built.url)
     } else {
@@ -243,34 +249,48 @@ fn flash(ctx: &Ctx, env: &Env, c: &Candidate) -> Result<()> {
         .upload("firmware.bin", &c.data, &report)
         .map_err(nothing)?;
     accepted(ctx, &path).map_err(nothing)?;
+    pending::check(router).map_err(nothing)?;
 
     let mark = Mark::now(router, env.clock.as_ref()).map_err(nothing)?;
     progress("Installing. Do not cut the power.");
-    // The file is read while the flash is written. From here on it must stay, whatever the
-    // connection reports.
-    tmp.keep();
     let exec = Exec::write(["sysupgrade", &path]).timeout(180);
     let refusal = match router.exec(&exec) {
         Ok(o) if o.exit != 0 => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
         Ok(_) => None,
+        // The image is removed when `tmp` goes.
+        Err(Error::NotSent(m)) => {
+            return Err(Error::NotSent(format!("nothing was installed: {m}")));
+        }
         // Perhaps the program was never started.
         Err(Error::Failed(m)) => Some(m),
         Err(e) if lost(&e) => None,
-        Err(e) => return Err(e),
+        Err(e) => {
+            tmp.keep();
+            return Err(e);
+        }
     };
     progress("Waiting until the router is back ...");
     if let Some(said) = refusal {
         match until_back(ctx, env.clock.as_ref(), mark, DOUBT) {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                tmp.keep();
+                return Ok(());
+            }
+            // It answers and did not restart: nothing reads the image, which `tmp` removes.
             Err(Error::Failed(_)) => {
                 return Err(Error::failed(format!(
                     "sysupgrade on the router stopped, and the old firmware still runs: {said}"
                 )));
             }
             Err(Error::Unreachable(_)) => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                tmp.keep();
+                return Err(e);
+            }
         }
     }
+    // The file is read while the flash is written: it must stay, whatever the connection reports.
+    tmp.keep();
     until_back(ctx, env.clock.as_ref(), mark, PATIENCE).map(|_| ())
 }
 
@@ -319,6 +339,7 @@ fn explain(e: Error, backup: &std::path::Path) -> Error {
             ),
         },
         Error::Failed(m) => Error::Failed(format!("{m}. {backup}")),
+        Error::NotSent(m) => Error::NotSent(format!("{m}. {backup}")),
         Error::SignIn(m) => Error::SignIn(format!(
             "{m}. The router answers after the upgrade but does not accept the sign-in. {backup}"
         )),

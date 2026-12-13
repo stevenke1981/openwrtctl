@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// A server whose only tool is the probe, run by `runner`.
-fn probe_server(router: &FakeRouter, runner: Runner, deadline: Duration) -> Server {
+pub(super) fn probe_server(router: &FakeRouter, runner: Runner, deadline: Duration) -> Server {
     Server::with(router.ctx(), vec![probe_tool()], runner, deadline)
 }
 
@@ -21,7 +21,7 @@ fn call_probe(s: &Server) -> Value {
     rpc(s, request(1, "tools/call", args))["result"].clone()
 }
 
-fn runner(
+pub(super) fn runner(
     f: impl Fn(&crate::context::Ctx) -> Result<Outcome, Error> + Send + Sync + 'static,
 ) -> Runner {
     Arc::new(move |ctx, _, _| f(ctx))

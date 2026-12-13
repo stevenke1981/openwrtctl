@@ -31,6 +31,41 @@ pub fn parse_sha256(text: &str) -> Result<String> {
     }
 }
 
+/// The one sysupgrade image among `images` for the file system the router runs from
+/// (`rootfs_type` of `system board`: `squashfs` on most routers, `ext4` on some boards with an SD
+/// card or a disk). An image for another file system would reformat the router's storage.
+pub fn for_file_system<'a>(
+    images: &[&'a serde_json::Value],
+    rootfs: Option<&str>,
+) -> Result<&'a serde_json::Value> {
+    let system = |i: &serde_json::Value| i["filesystem"].as_str().map(str::to_string);
+    let fitting: Vec<&serde_json::Value> = match rootfs {
+        // One image that does not say: there is no choice to make.
+        Some(_) if matches!(images, [only] if system(only).is_none()) => images.to_vec(),
+        Some(fs) => images
+            .iter()
+            .copied()
+            .filter(|i| system(i).as_deref() == Some(fs))
+            .collect(),
+        None => images.to_vec(),
+    };
+    match (&fitting[..], rootfs) {
+        ([only], _) => Ok(only),
+        ([], _) if images.is_empty() => Err(Error::failed("there is no sysupgrade image")),
+        ([], Some(fs)) => {
+            let there: Vec<String> = images.iter().filter_map(|i| system(i)).collect();
+            Err(Error::failed(format!(
+                "the router runs from {fs}, and there is no sysupgrade image for it (only {}). Installing one for another file system would wipe the storage",
+                there.join(", ")
+            )))
+        }
+        (_, None) => Err(Error::failed(
+            "there are sysupgrade images for several file systems, and the router does not say which one it runs from (rootfs_type)",
+        )),
+        _ => Err(Error::failed("there are several sysupgrade images")),
+    }
+}
+
 /// The target comes from the router and becomes a part of a URL.
 pub fn check_target(target: &str) -> Result<()> {
     let part = |p: &str| {

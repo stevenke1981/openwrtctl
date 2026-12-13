@@ -17,6 +17,8 @@ pub struct Spec {
     pub fixed: &'static [&'static str],
     /// Arguments that are not offered, by clap id.
     pub deny: &'static [&'static str],
+    /// The command also asks OpenWrt's servers (downloads.openwrt.org).
+    pub open_world: bool,
 }
 
 const fn spec(name: &'static str, title: &'static str, path: &'static [&'static str]) -> Spec {
@@ -26,6 +28,15 @@ const fn spec(name: &'static str, title: &'static str, path: &'static [&'static 
         path,
         fixed: &[],
         deny: &[],
+        open_world: false,
+    }
+}
+
+/// A command that also asks OpenWrt's servers.
+const fn online(spec: Spec) -> Spec {
+    Spec {
+        open_world: true,
+        ..spec
     }
 }
 
@@ -95,17 +106,21 @@ pub const SPECS: &[Spec] = &[
         "Services and whether they run",
         &["service", "list"],
     ),
-    spec(
+    online(spec(
         "upgrade_check",
         "Installed and newest OpenWrt release",
         &["upgrade", "check"],
-    ),
-    spec("audit", "Find risky settings (does not fix)", &["audit"]),
-    Spec {
+    )),
+    online(spec(
+        "audit",
+        "Find risky settings (does not fix)",
+        &["audit"],
+    )),
+    online(Spec {
         fixed: &["--no-update"],
         deny: &["push", "no_update"],
         ..spec("alert", "Check health and security once", &["alert"])
-    },
+    }),
     spec(
         "doctor",
         "Check configuration, sign-in and permissions",
@@ -211,6 +226,7 @@ pub struct Tool {
     pub path: Vec<&'static str>,
     pub fixed: Vec<&'static str>,
     pub params: Vec<Param>,
+    pub open_world: bool,
 }
 
 fn find<'a>(root: &'a Command, path: &[&str]) -> Option<&'a Command> {
@@ -254,6 +270,7 @@ pub(super) fn tool(root: &Command, spec: &'static Spec) -> Option<Tool> {
         path: path.to_vec(),
         fixed: spec.fixed.to_vec(),
         params,
+        open_world: spec.open_world,
     })
 }
 
@@ -418,7 +435,7 @@ impl Tool {
                 "title": self.title,
                 "readOnlyHint": true,
                 "destructiveHint": false,
-                "openWorldHint": false,
+                "openWorldHint": self.open_world,
             },
         })
     }

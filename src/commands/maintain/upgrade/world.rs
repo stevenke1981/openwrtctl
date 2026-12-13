@@ -1,12 +1,13 @@
 //! A router, the servers of OpenWrt and an upgrade between them, for tests.
 use super::super::backup::testing::with_backup;
+use super::super::pending;
 use super::super::testenv::env;
 use super::*;
 use crate::commands::maintain::archive;
 use crate::download::FakeFetch;
 use crate::firmware::image::{build, sample_metadata};
 use crate::firmware::{profiles, releases};
-use crate::router::{Effect, ExecOutput};
+use crate::router::{Effect, ExecOutput, Router};
 use crate::testing::{FakeRouter, Sent};
 use serde_json::Value;
 
@@ -18,6 +19,8 @@ pub enum Flash {
     Refuses,
     NeverReturns,
     OldFirmwareStarts,
+    /// The connection failed before anything reached the router.
+    NotSent,
 }
 
 /// Everything is fine, unless a test changes something.
@@ -37,6 +40,8 @@ pub struct World {
     pub rom_world: &'static str,
     pub args: InstallArgs,
     pub yes: bool,
+    /// From this check on (1 is the first), a settings change waits for its confirmation.
+    pub unfinished_change: Option<usize>,
 }
 
 impl Default for World {
@@ -56,6 +61,7 @@ impl Default for World {
             rom_world: "base-files\n",
             args: InstallArgs::default(),
             yes: true,
+            unfinished_change: None,
         }
     }
 }
@@ -119,6 +125,14 @@ impl World {
                 }
             });
         let router = with_backup(router, self.backup.clone(), self.damage_upload);
+        let (mut checks, from) = (0, self.unfinished_change);
+        let router = router.handle_exec(move |e| {
+            let checking = pending::fake::program(&e.argv).is_empty();
+            checks += usize::from(checking);
+            let busy = checking && from.is_some_and(|f| checks >= f);
+            let waiting = pending::fake::waiting(FakeRouter::new());
+            busy.then(|| waiting.exec(e))
+        });
         router.handle_exec(move |e| {
             let exit = |exit: i32, stderr: &str| {
                 Some(Ok(ExecOutput {
@@ -132,6 +146,9 @@ impl World {
                 ["sysupgrade", path] if path.starts_with("/tmp/") => {
                     if flash == Flash::Refuses {
                         return exit(1, "Cannot save config");
+                    }
+                    if flash == Flash::NotSent {
+                        return Some(Err(Error::NotSent("no route to host".into())));
                     }
                     flashed.lock().unwrap().0 = true;
                     match flash {
@@ -195,15 +212,17 @@ impl Run {
     /// The steps that matter, in order.
     pub fn steps(&self) -> Vec<&'static str> {
         let step = |s: &Sent| match s {
-            Sent::Exec(e) if e.effect == Effect::Write => match e.argv[0].as_str() {
-                "sysupgrade" => match e.argv[1].as_str() {
-                    "-b" => Some("backup"),
-                    "-T" => Some("test"),
-                    _ => Some("flash"),
-                },
-                "sh" => Some("upload"),
-                _ => None,
-            },
+            Sent::Exec(e) if e.effect == Effect::Write => {
+                match pending::fake::program(&e.argv)[0].as_str() {
+                    "sysupgrade" => match pending::fake::program(&e.argv)[1].as_str() {
+                        "-b" => Some("backup"),
+                        "-T" => Some("test"),
+                        _ => Some("flash"),
+                    },
+                    "sh" => Some("upload"),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         self.router.sent().iter().filter_map(step).collect()

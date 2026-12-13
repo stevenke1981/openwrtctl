@@ -1,5 +1,5 @@
 //! Finding the image for one model in OpenWrt's `profiles.json`.
-use super::{DOWNLOADS, check_file_name, check_target, parse_sha256};
+use super::{DOWNLOADS, check_file_name, check_target, for_file_system, parse_sha256};
 use crate::download::Fetch;
 use crate::error::{Error, Result};
 use crate::model::release::Version;
@@ -49,34 +49,20 @@ impl Profiles {
             data,
         })
     }
-    /// The one `sysupgrade` image for exactly this `board_name`.
-    pub fn sysupgrade(&self, board_name: &str) -> Result<Official> {
+    /// The one `sysupgrade` image for exactly this `board_name` and the file system the router
+    /// runs from (`None`: it does not say).
+    pub fn sysupgrade(&self, board_name: &str, rootfs: Option<&str>) -> Result<Official> {
         let (profile, p) = self.profile(board_name)?;
         let images: Vec<&Value> = list(p, "images")
             .iter()
             .filter(|i| i["type"] == "sysupgrade")
             .collect();
-        // Boards with an SD card have one image per file system; a router runs from squashfs.
-        let squashfs: Vec<&&Value> = images
-            .iter()
-            .filter(|i| i["filesystem"] == "squashfs")
-            .collect();
-        let image = match (&images[..], &squashfs[..]) {
-            ([only], _) => only,
-            (_, [only]) => **only,
-            ([], _) => {
-                return Err(Error::failed(format!(
-                    "OpenWrt {} has no sysupgrade image for {board_name}; see https://firmware-selector.openwrt.org",
-                    self.version
-                )));
-            }
-            _ => {
-                return Err(Error::failed(format!(
-                    "OpenWrt {} has several sysupgrade images for {board_name}; choose one on https://firmware-selector.openwrt.org",
-                    self.version
-                )));
-            }
-        };
+        let image = for_file_system(&images, rootfs).map_err(|e| {
+            Error::failed(format!(
+                "OpenWrt {} for {board_name}: {e}; see https://firmware-selector.openwrt.org",
+                self.version
+            ))
+        })?;
         let name = text(image, "name");
         check_file_name(&name)?;
         Ok(Official {
@@ -151,20 +137,27 @@ mod tests {
 
     #[test]
     fn finds_the_image_of_exactly_this_board() {
-        let i = profiles().sysupgrade("acme,one").unwrap();
+        let i = profiles().sysupgrade("acme,one", Some("squashfs")).unwrap();
         assert_eq!(i.profile, "acme_one");
         assert_eq!(
             i.url,
             "https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/openwrt-25.12.6-acme_one-squashfs-sysupgrade.bin"
         );
         assert_eq!(i.size, Some(10));
+        assert_eq!(profiles().sysupgrade("acme,one", None).unwrap(), i);
+        // One image per file system: the one the router runs from, never a guess.
+        let two = |fs| profiles().sysupgrade("acme,two", fs);
+        assert!(two(Some("squashfs")).unwrap().name.contains("squashfs"));
+        assert!(two(Some("ext4")).unwrap().name.contains("ext4"));
+        let e = two(Some("ubifs")).unwrap_err().to_string();
         assert!(
-            profiles()
-                .sysupgrade("acme,two")
-                .unwrap()
-                .name
-                .contains("squashfs")
+            e.contains("runs from ubifs") && e.contains("squashfs, ext4"),
+            "{e}"
         );
+        let e = two(None).unwrap_err().to_string();
+        assert!(e.contains("rootfs_type"), "{e}");
+        let e = profiles().sysupgrade("acme,one", Some("ext4")).unwrap_err();
+        assert!(e.to_string().contains("no sysupgrade image for it"), "{e}");
         for (board, why) in [
             ("acme,three", "no sysupgrade image"),
             ("acme,four", "more than one profile"),
@@ -172,7 +165,7 @@ mod tests {
             ("ACME,ONE", "no image"),
             ("", "no image"),
         ] {
-            let e = profiles().sysupgrade(board).unwrap_err().to_string();
+            let e = profiles().sysupgrade(board, None).unwrap_err().to_string();
             assert!(e.contains(why), "{board}: {e}");
         }
     }

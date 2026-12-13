@@ -6,6 +6,7 @@ pub mod upgrade;
 
 mod archive;
 mod local;
+mod pending;
 mod transfer;
 mod wait;
 
@@ -66,6 +67,52 @@ mod testenv {
         }
         fn sleep(&self, time: Duration) {
             self.0.set(self.0.get() + time);
+        }
+    }
+
+    /// A POSIX shell for scripts that run on the router; `None` on Windows without Git Bash.
+    pub fn shell() -> Option<std::path::PathBuf> {
+        let candidates = [
+            "dash",
+            "sh",
+            r"C:\Program Files\Git\usr\bin\dash.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+        ];
+        let works = |s: &std::path::PathBuf| {
+            std::process::Command::new(s)
+                .args(["-c", "exit 0"])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let found = candidates.iter().map(std::path::PathBuf::from).find(works);
+        if found.is_none() {
+            if !cfg!(windows) {
+                panic!("there is no sh");
+            }
+            eprintln!("skipped: Git Bash is not installed");
+        }
+        found
+    }
+
+    /// The path as the shell of Git for Windows writes it.
+    pub fn unix(path: &std::path::Path) -> String {
+        let p = path.to_string_lossy().replace('\\', "/");
+        match p.split_once(":/") {
+            Some((drive, rest)) if drive.len() == 1 => {
+                format!("/{}/{rest}", drive.to_lowercase())
+            }
+            _ => p,
+        }
+    }
+
+    /// A file that the shell may run.
+    pub fn executable(file: &std::path::Path, text: &str) {
+        std::fs::write(file, format!("#!/bin/sh\n{text}")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(file, mode).unwrap();
         }
     }
 
