@@ -121,8 +121,9 @@ With `transport = "local"`, openwrtctl runs on the OpenWrt router and gives its 
 router's own `/bin/sh`, exactly as it would over SSH, but without a connection, a host key or a
 password. Use it from an SSH session on the router, from cron, or as an MCP server there.
 
-- It works only on OpenWrt: elsewhere (also on Windows) every command that needs the router ends
-  with exit status 2 and says so; `/etc/openwrt_release` must exist.
+- It works only on OpenWrt: `/etc/openwrt_release` must exist. Elsewhere (also on Windows) a
+  command that needs the router says so and ends with exit status 2; commands that collect several
+  things, such as `status`, say it for each of them and end with 1.
 - Run it as root: the settings and most ubus calls need root. `openwrtctl doctor` checks this, the
   `ubus` program and the `ucode` modules.
 - Secrets travel as over SSH: through `ucode` on its standard input, never as arguments (see
@@ -141,6 +142,13 @@ password. Use it from an SSH session on the router, from cron, or as an MCP serv
   first is on the router, and the upgrade does not keep it; copy it elsewhere when it asks.
 - `service stop dropbear` needs `--force`, and restarting it can end the SSH session that runs
   openwrtctl. `pkg remove` keeps `ucode`, its modules and `openwrtctl` itself.
+- The router's programs get openwrtctl's environment without `OPENWRTCTL_PASSWORD`, and no
+  terminal: their input is empty, and they run in a process group of their own, so that Ctrl-C
+  stops openwrtctl but not a change it is handing over. A program run with `exec` that opens
+  `/dev/tty` to ask something (such as `passwd`) is therefore stopped by the system until the time
+  limit ends it; give such a program its input on stdin, or run it yourself.
+- Connecting with `ssh` from the router to itself (`setup 127.0.0.1`) works, but changes that can
+  cut access then also wait for you, as with `local`, and `setup` points to `setup --local`.
 
 ## `[security]`
 

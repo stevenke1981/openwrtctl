@@ -86,7 +86,9 @@ impl Runner for LocalRouter {
         let mut command = process::quiet(&self.shell);
         command
             .args(["-c", &format!("{}{}", self.prelude, script.loader)])
-            .envs(self.env.iter().map(|(k, v)| (k, v)));
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            // The programs on the router never need it, and some of them show their environment.
+            .env_remove(crate::credentials::VARIABLE);
         // As over SSH, Ctrl-C or the end of the terminal session stops openwrtctl but not what
         // it started on the router, such as handing a change to its watchdog.
         #[cfg(unix)]

@@ -1,10 +1,11 @@
 //! Our side of a change: hand it to the router, prove with a new connection that it is still
 //! reachable, confirm, and read everything back.
 use super::plan::{self, Configs};
-use super::{ChangeSet, Person, UciOp, Witness};
+use super::{ChangeSet, Confirmed, Person, UciOp, Witness};
 use crate::error::{Error, Result};
 use crate::outcome::safe;
-use crate::router::{Exec, ExecOutput, Router};
+use crate::router::{Call, Exec, ExecOutput, Router};
+use serde_json::Value;
 use std::time::{Duration, Instant};
 
 const AGENT: &str = include_str!("agent.sh");
@@ -94,25 +95,61 @@ struct Session<'a> {
     end: u64,
     /// Decides instead of a new connection, which proves nothing on the router itself.
     person: Option<&'a dyn Person>,
+    /// Why a new connection proves nothing, when it does not.
+    blind: &'static str,
 }
 
+const HERE: &str = "openwrtctl runs on the router itself";
+const LOOPBACK: &str = "this connection comes from the router itself";
+
+/// Whether this connection comes from the router itself, such as `ssh 127.0.0.1` there: then a
+/// new connection proves nothing either.
+fn from_itself(router: &dyn Router) -> Result<bool> {
+    let Some(client) = router.session()?.client_address.map(|c| c.to_canonical()) else {
+        return Ok(false);
+    };
+    if client.is_loopback() {
+        return Ok(true);
+    }
+    let dump = router.call(&Call::read("network.interface", "dump"))?;
+    let address = |a: &Value| a["address"].as_str()?.parse::<std::net::IpAddr>().ok();
+    let interfaces = dump["interface"].as_array().into_iter().flatten();
+    let own = interfaces.flat_map(|i| {
+        let listed = ["ipv4-address", "ipv6-address"].into_iter();
+        let mut found: Vec<_> = listed
+            .flat_map(|k| i[k].as_array().into_iter().flatten().filter_map(address))
+            .collect();
+        let delegated = i["ipv6-prefix-assignment"].as_array().into_iter().flatten();
+        found.extend(delegated.filter_map(|p| address(&p["local-address"])));
+        found
+    });
+    Ok(own.map(|a| a.to_canonical()).any(|a| a == client))
+}
+
+/// `None`: there was nothing to change.
 pub fn run(
     router: &dyn Router,
     change: &ChangeSet,
     clock: &dyn Clock,
     witness: &Witness,
-) -> Result<()> {
+) -> Result<Option<Confirmed>> {
     let before = plan::load(router, &change.ops)?;
     let plan = plan::plan(&before, &change.ops)?;
     if plan::difference(&plan.after, &before).is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    let person = match witness {
-        Witness::Person(p) if change.can_cut_access() => match p {
-            Some(p) => Some(p.as_ref()),
-            None => return Err(nobody_to_ask(change)),
+    let blind = match witness.here {
+        true => Some(HERE),
+        false if change.can_cut_access() && from_itself(router)? => Some(LOOPBACK),
+        false => None,
+    };
+    let (person, how) = match blind {
+        Some(why) if change.can_cut_access() => match &witness.person {
+            Some(p) => (Some(p.as_ref()), Confirmed::Person),
+            None => return Err(nobody_to_ask(change, why)),
         },
-        _ => None,
+        Some(_) => (None, Confirmed::Harmless),
+        None => (None, Confirmed::NewConnection),
     };
     let mut secs = change.rollback_secs.clamp(40, 900);
     if person.is_some() {
@@ -136,8 +173,9 @@ pub fn run(
         after: plan.after,
         end: clock.seconds() + secs,
         person,
+        blind: blind.unwrap_or(HERE),
     };
-    match sent {
+    let done = match sent {
         Ok(o) if o.exit == 0 => session.settle(),
         // The agent's refusals, all before it changes anything.
         Ok(o) if (10..=17).contains(&o.exit) => Err(Error::failed(format!(
@@ -162,20 +200,21 @@ pub fn run(
             format!("the connection broke while the change was sent: {e}"),
             false,
         ),
-    }
+    };
+    done.map(|()| Some(how))
 }
 
-/// With `local` and no terminal, a change that can cut access would be confirmed by nobody.
-fn nobody_to_ask(change: &ChangeSet) -> Error {
+/// Without a terminal, a change that can cut access would be confirmed by nobody.
+fn nobody_to_ask(change: &ChangeSet, why: &str) -> Error {
     let mut configs: Vec<&str> = change.ops.iter().map(|o| o.config()).collect();
     configs.sort_unstable();
     configs.dedup();
     Error::need(
         format!(
-            "nothing was changed: openwrtctl runs on the router itself, so no new connection can \
-             show that you can still reach it after a change of {}, and without a terminal nobody \
-             can confirm it. Run it in a terminal without --no-input and confirm from a new \
-             connection when asked, or run it from another computer",
+            "nothing was changed: {why}, so no new connection can show that you can still reach \
+             it after a change of {}, and without a terminal nobody can confirm it. Run it in a \
+             terminal without --no-input and confirm from a new connection when asked, or run it \
+             from another computer",
             configs.join(", ")
         ),
         &["confirmation"],
@@ -275,9 +314,9 @@ impl Session<'_> {
             let why = "there was no time left to ask whether the router can still be reached";
             return self.give_up(why.into(), false);
         }
+        let blind = self.blind;
         let question = format!(
-            "The new settings are active. openwrtctl runs on the router itself, so it cannot tell \
-             whether you can still reach it. Open a NEW connection to the router now: a new SSH \
+            "The new settings are active. {blind}, so openwrtctl cannot tell whether you can still reach it. Open a NEW connection to the router now: a new SSH \
              session, or LuCI in a new browser tab. This session does not count, because a \
              connection that is already open can keep working. Does the new one work? Type yes \
              within {left} seconds to keep the new settings; anything else, or no answer, brings \

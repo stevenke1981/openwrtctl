@@ -544,7 +544,7 @@ fn on_the_router_itself_it_installs_and_does_not_wait_for_itself() {
 }
 
 #[test]
-fn on_the_router_itself_a_refusal_is_reported_and_the_image_removed() {
+fn on_the_router_itself_a_refusal_is_reported_and_the_image_kept() {
     let r = World {
         local: true,
         flash: Flash::Refuses,
@@ -556,8 +556,18 @@ fn on_the_router_itself_a_refusal_is_reported_and_the_image_removed() {
         e.contains("old firmware still runs") && e.contains("Cannot save config"),
         "{e}"
     );
+    // procd may still be about to read it.
+    assert!(e.contains("/tmp/openwrtctl.a1B2c3/firmware.bin"), "{e}");
+    let sent = r.router.sent();
+    let flash =
+        |s: &Sent| matches!(s, Sent::Exec(e) if e.argv[0] == "sysupgrade" && e.argv.len() == 2);
+    let flashed = sent.iter().rposition(flash).unwrap();
     let removed = |s: &Sent| matches!(s, Sent::Exec(e) if e.argv[0] == "rm");
-    assert!(r.router.sent().iter().any(removed));
+    assert!(
+        !sent[flashed..].iter().any(removed),
+        "{:?}",
+        &sent[flashed..]
+    );
 }
 
 #[test]

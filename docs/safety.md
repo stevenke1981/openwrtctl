@@ -109,6 +109,15 @@ such a change by itself there:
   anything is sent (exit status 3). `--yes` answers the questions before a change, never this one.
   Changes of `system` and `luci` settings are confirmed as usual.
 
+The same holds over SSH when the connection comes from the router itself: from `127.0.0.1`, `::1`
+or one of the router's own addresses. openwrtctl checks that before it sends a change.
+
+Input typed before the question does not answer it: on Linux and other Unix systems openwrtctl
+discards what is waiting in the terminal when it asks, and it ignores a line that arrives within
+1.5 seconds of the question. Input from a pipe or a file never answers it, because the question is
+only asked in a terminal. A program that drives a terminal (`expect`, a pseudo-terminal) can still
+type `yes`; that is not prevented.
+
 This proof is weaker than the one over SSH: openwrtctl cannot check that you really tried a new
 connection, it can only ask. Changing `dropbear` settings from an SSH session can end that session,
 and openwrtctl with it, before you can answer; such a change then always rolls back. Make it from

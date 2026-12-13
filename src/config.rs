@@ -245,12 +245,22 @@ impl Config {
         }
         if explicit.is_none()
             && let Some(s) = system
-            && let Some(config) = Self::read_file(s)?
         {
-            return Ok(Config {
-                file,
-                ..Self::from_system(config, s)
-            });
+            match Self::read_file(s) {
+                Ok(Some(config)) => {
+                    return Ok(Config {
+                        file,
+                        ..Self::from_system(config, s)
+                    });
+                }
+                Ok(None) => {}
+                // `setup` and `config init` must still be able to write the user's own file,
+                // which replaces this one.
+                Err(e) if may_be_missing => {
+                    eprintln!("openwrtctl: warning: {e}; it is not used here");
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(Config {
             file,
@@ -434,6 +444,10 @@ mod tests {
         std::fs::write(&system, "[router]\nhots = 1\n").unwrap();
         let e = read(None, "none.toml", false).unwrap_err().to_string();
         assert!(e.contains("system.toml") && e.contains("hots"), "{e}");
+        // ... but they do not stop the way out: writing the user's own file.
+        let c = read(None, "none.toml", true).unwrap();
+        assert_eq!((c.router.transport, c.system), (Transport::Ssh, None));
+        assert_eq!(c.file, path("none.toml"));
         assert_eq!(system_file().is_some(), cfg!(unix));
     }
 

@@ -50,7 +50,14 @@ pub fn run(ctx: &Ctx, args: &Args) -> Result<Outcome> {
     let new = plan(ctx, args)?;
     let mut to_store = None;
     let (session, board) = match new.router.transport {
-        Transport::Ssh => over_ssh(ctx, &new)?,
+        Transport::Ssh => {
+            let found = over_ssh(ctx, &new)?;
+            let on_openwrt = std::path::Path::new(crate::router::local::RELEASE_FILE).exists();
+            if let Some(hint) = loopback_hint(&found.0, on_openwrt) {
+                eprintln!("openwrtctl: warning: {hint}");
+            }
+            found
+        }
         Transport::Local => test(&LocalRouter::new())?,
         Transport::Http => {
             let address = url(&new)?;
@@ -97,6 +104,12 @@ fn plan(ctx: &Ctx, args: &Args) -> Result<Config> {
             };
         }
         return Ok(new);
+    }
+    // Before any connection or password: there is nowhere to keep it.
+    if args.keyring && !crate::credentials::vault::AVAILABLE {
+        return Err(Error::Usage(
+            crate::credentials::vault::missing().to_string(),
+        ));
     }
     let mut missing = vec![];
     match &args.host {
@@ -173,6 +186,17 @@ fn ask(question: &str) -> Result<String> {
 }
 
 type Found = (SessionInfo, Option<Board>);
+
+/// SSH from the router to itself works, but `local` is the way there.
+fn loopback_hint(session: &SessionInfo, on_openwrt: bool) -> Option<String> {
+    let client = session.client_address?.to_canonical();
+    (on_openwrt && client.is_loopback()).then(|| {
+        "this SSH connection goes from the router to itself. openwrtctl setup --local does the \
+         same without SSH; either way, changes that can cut access wait for you to confirm them \
+         from a new connection"
+            .to_string()
+    })
+}
 
 fn over_ssh(ctx: &Ctx, new: &Config) -> Result<Found> {
     let connect = || test(&SshRouter::new(new, ctx.no_input)?);
@@ -377,6 +401,34 @@ mod tests {
         let saved = Config::load(Some(&ctx.config.file)).unwrap();
         assert_eq!(saved.alert.max_celsius, 70);
         assert_eq!(saved.router.transport, Transport::Local);
+    }
+
+    /// The router packages are built without a credential store.
+    #[test]
+    #[cfg(not(feature = "keyring"))]
+    fn without_a_credential_store_keyring_is_refused_at_once() {
+        let router = FakeRouter::new();
+        let ctx = router.ctx();
+        let e = plan(&ctx, &args(&["192.0.2.1", "--http", "--keyring"])).unwrap_err();
+        assert_eq!(e.exit_code(), 2, "{e}");
+        assert!(e.to_string().contains("has none"), "{e}");
+        assert_eq!(router.sent(), []);
+    }
+
+    #[test]
+    fn ssh_to_the_router_itself_points_to_local() {
+        let session = |client: &str| SessionInfo {
+            transport: "ssh".into(),
+            host: "127.0.0.1".into(),
+            user: "root".into(),
+            client_address: Some(client.parse().unwrap()),
+        };
+        for client in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let hint = loopback_hint(&session(client), true).unwrap();
+            assert!(hint.contains("setup --local"), "{hint}");
+            assert!(loopback_hint(&session(client), false).is_none());
+        }
+        assert!(loopback_hint(&session("192.0.2.100"), true).is_none());
     }
 
     #[test]
