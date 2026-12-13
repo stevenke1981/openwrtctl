@@ -228,3 +228,13 @@ fn read_only_refuses_writes_before_anything_runs() {
     assert_eq!(fake.starts(), 1, "only the read ran");
     assert_eq!(Exec::read(["x"]).effect, Effect::Read);
 }
+
+#[test]
+fn the_password_variable_does_not_reach_the_routers_programs() {
+    let Some(fake) = Fake::new() else { return };
+    let router = fake.router().env(crate::credentials::VARIABLE, SECRET);
+    let script = r#"echo "${OPENWRTCTL_PASSWORD-unset} $ROUTER""#;
+    let out = router.exec(&Exec::read(["sh", "-c", script])).unwrap();
+    assert!(!out.text().contains(SECRET), "{}", out.text());
+    assert!(out.text().starts_with("unset "), "{}", out.text());
+}

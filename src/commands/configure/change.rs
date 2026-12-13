@@ -186,9 +186,13 @@ pub fn run(ctx: &Ctx, dry: DryRun, change: ChangeSet, warnings: &[String]) -> Re
         ));
     }
     ctx.applier.apply(&ctx.router, &change)?;
+    let how = ctx
+        .applier
+        .confirmed()
+        .unwrap_or(crate::apply::Confirmed::NewConnection);
     Ok(Outcome::new(
         data(true),
-        format!("{text}Applied, confirmed over a new connection and read back.\n"),
+        format!("{text}Applied, {} and read back.\n", how.text()),
     ))
 }
 
@@ -243,6 +247,40 @@ mod tests {
         )
     }
     const REAL: DryRun = DryRun { dry_run: false };
+
+    /// Applies nothing, but says that a person confirmed it.
+    struct ByPerson;
+
+    impl crate::apply::Applier for ByPerson {
+        fn apply(&self, _: &dyn crate::router::Router, _: &ChangeSet) -> Result<()> {
+            Ok(())
+        }
+        fn confirmed(&self) -> Option<crate::apply::Confirmed> {
+            Some(crate::apply::Confirmed::Person)
+        }
+    }
+
+    #[test]
+    fn it_says_what_confirmed_the_change() {
+        let r = router();
+        let mut ctx = r.ctx();
+        ctx.yes = true;
+        let o = run(&ctx, REAL, change(), &[]).unwrap();
+        assert!(
+            o.text.contains("confirmed over a new connection"),
+            "{}",
+            o.text
+        );
+        ctx.applier = Box::new(ByPerson);
+        let o = run(&ctx, REAL, change(), &[]).unwrap();
+        assert!(
+            o.text
+                .contains("confirmed by you after a new connection worked"),
+            "{}",
+            o.text
+        );
+        assert!(!o.text.contains("over a new connection and"), "{}", o.text);
+    }
 
     #[test]
     fn nothing_is_applied_without_a_confirmation() {

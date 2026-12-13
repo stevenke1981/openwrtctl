@@ -79,7 +79,7 @@ pub fn run(ctx: &Ctx, _args: &Args) -> Result<Outcome> {
             &["identity", "sign_in"],
             "openwrtctl runs on the router itself: nothing to trust or sign in to",
         );
-        here(ctx.router.as_ref(), &mut report);
+        here(ctx.router.as_ref(), ctx.no_input, &mut report);
         return Ok(outcome(&report));
     }
     if local(ctx, &mut report)? {
@@ -257,7 +257,7 @@ echo "ucode=$?""#;
 const HERE_CHECKS: &[&str] = &["system", "root", "ubus", "ucode"];
 
 /// The checks for `local`, where openwrtctl runs on the router itself.
-fn here(router: &dyn Router, report: &mut Report) {
+fn here(router: &dyn Router, no_input: bool, report: &mut Report) {
     let later = || {
         [
             &HERE_CHECKS[1..],
@@ -348,7 +348,18 @@ fn here(router: &dyn Router, report: &mut Report) {
         Err(e) => report.fail("openwrt", &e, ""),
     }
     settings(router, report);
-    changes(Transport::Local, report);
+    if no_input {
+        // Only a person at a terminal can confirm what can cut access; see `apply`.
+        report.add(
+            "changes",
+            Status::Warn,
+            "only of `system` and `luci` settings: without a terminal (or with --no-input), \
+             changes that can cut access are refused, because only you can confirm them",
+            "run openwrtctl in a terminal to change network, firewall, Wi-Fi or other settings",
+        );
+    } else {
+        changes(Transport::Local, report);
+    }
     objects(router, report);
     report.skip(&["clock"], "this is the router's own clock");
 }
@@ -566,7 +577,12 @@ mod tests {
     }
 
     fn here_checks(router: &FakeRouter) -> Vec<(&'static str, Status)> {
+        here_checks_with(router, false)
+    }
+
+    fn here_checks_with(router: &FakeRouter, no_input: bool) -> Vec<(&'static str, Status)> {
         let mut ctx = router.ctx();
+        ctx.no_input = no_input;
         ctx.config.router.transport = Transport::Local;
         let out = run(&ctx, &Args {}).unwrap();
         let checks = out.data["checks"].as_array().unwrap().clone();
@@ -619,6 +635,9 @@ mod tests {
             assert_eq!(status(&good, name), Status::Pass, "{name}");
         }
         assert_eq!(status(&good, "identity"), Status::Skip);
+        // Without a terminal nobody can confirm what can cut access.
+        let unattended = here_checks_with(&on_router(true, "root", "0"), true);
+        assert_eq!(status(&unattended, "changes"), Status::Warn);
         let user = here_checks(&on_router(true, "nobody", "101"));
         assert_eq!(
             (status(&user, "root"), status(&user, "ucode")),

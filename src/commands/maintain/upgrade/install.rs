@@ -360,12 +360,17 @@ fn start_here(ctx: &Ctx, env: &Env, mut tmp: TempDir, path: &str) -> Result<Flas
             tmp.keep();
             Ok(Flashed::Started)
         }
-        // Still running a while later: the installation did not start, so `tmp` can go.
+        // procd may run the installation even when sysupgrade reports an error, and then it
+        // reads the image later: it stays, and the restart clears /tmp.
         Ok(o) => {
+            tmp.keep();
             let said = String::from_utf8_lossy(&o.stderr).trim().to_string();
             env.clock.sleep(STILL_HERE);
             Err(Error::failed(format!(
-                "sysupgrade on the router stopped, and the old firmware still runs: {said}"
+                "sysupgrade on the router stopped, and the old firmware still runs: {said}. The \
+                 image stays in {path} until the router restarts; remove it with rm -r {} to \
+                 free the memory",
+                path.rsplit_once('/').map_or(path, |(dir, _)| dir)
             )))
         }
         Err(Error::NotSent(m)) => Err(Error::NotSent(format!("nothing was installed: {m}"))),
