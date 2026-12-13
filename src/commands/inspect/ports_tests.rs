@@ -254,7 +254,10 @@ fn saved_settings_are_not_the_running_rules() {
         "jump reject_from_wan",
         "tcp dport 22 accept comment \"!fw4: Old SSH\"\n\t\tjump reject_from_wan",
     );
-    let r = router(&[]).prints(&["nft", "list", "ruleset"], Box::leak(extra.into_boxed_str()));
+    let r = router(&[]).prints(
+        &["nft", "list", "ruleset"],
+        Box::leak(extra.into_boxed_str()),
+    );
     let o = run(&r.ctx(), &Args {}).unwrap();
     assert_eq!(find(&o, "tcp", 22)["internet"], "unknown");
     assert!(reason(&o).contains("Old SSH"), "{}", reason(&o));
