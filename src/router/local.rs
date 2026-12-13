@@ -87,6 +87,13 @@ impl Runner for LocalRouter {
         command
             .args(["-c", &format!("{}{}", self.prelude, script.loader)])
             .envs(self.env.iter().map(|(k, v)| (k, v)));
+        // As over SSH, Ctrl-C or the end of the terminal session stops openwrtctl but not what
+        // it started on the router, such as handing a change to its watchdog.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         let markers = Markers {
             begin: script.begin(),
             end: script.end(),
