@@ -5,6 +5,8 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - `transport = "local"` and `setup --local`: openwrtctl runs on the router itself with the router's
@@ -19,6 +21,10 @@ All notable changes are listed here. The format follows
 
 - The TLS cryptography is chosen by the features `aws-lc` (default) and `ring` (router packages);
   `keyring` is an optional default feature.
+
+### Not tried
+
+- Nothing has been run on a real router yet, neither from a computer nor installed on the router.
 
 ## [0.1.0] - 2026-12-13
 
