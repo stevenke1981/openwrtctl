@@ -4,8 +4,12 @@ use serde_json::{Map, Value};
 
 pub const HIDDEN: &str = "***";
 
-/// Whether an option of this name holds a password, a key or a token.
+/// Whether an option of this name holds a password, a key or a token. Also every name that
+/// `uci show` hides, so that no secret is shown here or sent in a process list that is hidden there.
 pub fn is_secret_name(name: &str) -> bool {
+    if crate::commands::configure::change::is_secret(name) {
+        return true;
+    }
     let n = name.to_ascii_lowercase();
     if n.contains("public") {
         return false;
@@ -108,6 +112,23 @@ pub fn is_sensitive(call: &Call) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn names_that_the_review_found_missing() {
+        for n in [
+            "priv_key_pwd",
+            "priv_key2_pwd",
+            "pincode",
+            "credential",
+            "r0kh",
+            "r1kh",
+        ] {
+            assert!(is_secret_name(n), "{n}");
+        }
+        let mut v = json!({"values": {"pincode": 1234, "r0kh": ["02:00:00:00:03:00,ap,secret"]}});
+        assert_eq!(redact(&mut v), 2);
+        assert!(!v.to_string().contains("1234") && !v.to_string().contains("secret"));
+    }
 
     #[test]
     fn names() {
